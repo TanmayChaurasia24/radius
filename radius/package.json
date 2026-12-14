@@ -1,7 +1,7 @@
 {
   "name": "radiusbrowser",
   "productName": "Radius",
-  "version": "0.1.109-nightly.2",
+  "version": "0.1.109-nightly.5",
   "private": true,
   "packageManager": "pnpm@10.24.0",
   "type": "module",
@@ -247,6 +247,7 @@
     "lightningcss": "^1.32.0",
     "lucide-react": "^0.500.0",
     "node-gyp": "10.3.1",
+    "playwright-core": "1.52.0",
     "prosemirror-model": "^1.25.4",
     "prosemirror-state": "^1.4.4",
     "prosemirror-transform": "^1.12.0",
