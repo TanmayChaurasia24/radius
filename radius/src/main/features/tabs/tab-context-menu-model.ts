@@ -84,6 +84,9 @@ export function buildTabContextMenuModel(
     items.push(actionItem('create-worktree', 'New Worktree', {
       enabled: request.canCreateWorktree !== false,
     }))
+    if (request.canRenameGroup && request.groupId) {
+      items.push(actionItem('rename-group', 'Rename...'))
+    }
     items.push(actionItem('open-project-settings', 'Settings'))
     // Project sections no longer collapse: the native sidebar has no section
     // header row. Each project folder row still collapses its own group.
@@ -174,7 +177,7 @@ export function buildTabContextMenuModel(
     ))
   }
 
-  if (request.groupId && request.tabId === undefined) {
+  if (request.groupId && request.tabId === undefined && !request.sectionId) {
     items.push(actionItem('new-tab-in-group', 'New Tab in Group', {
       accelerator: 'CommandOrControl+N',
     }))
