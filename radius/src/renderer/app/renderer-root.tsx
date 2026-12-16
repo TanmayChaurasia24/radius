@@ -21,9 +21,9 @@ function RendererRootFallback() {
 }
 
 /**
- * The only persistent renderer-root decision. Native browser windows never
- * import the compatibility shell bundle; a runtime native-shell failure can
- * still switch to it without restarting the BrowserWindow.
+ * The only persistent renderer-root decision. Regular macOS browser windows
+ * always use the native AppKit host and never load the compatibility shell;
+ * standalone PWA windows and non-macOS platforms use CompatibilityBrowserApp.
  */
 export default function RendererRoot() {
   const nativeShellMode = React.useSyncExternalStore(

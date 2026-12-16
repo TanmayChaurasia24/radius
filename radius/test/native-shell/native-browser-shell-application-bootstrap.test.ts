@@ -83,7 +83,7 @@ test('application bootstrap reconciles policy with source identity outside React
   assert.equal(productShortcutStops, 3)
 })
 
-test('application bootstrap stops the controller when native policy becomes unavailable', () => {
+test('application bootstrap stops on failure and restarts when recovery is retried', () => {
   const bridge = new NativeBrowserShellTabsBridgeStore()
   const mode = new RendererNativeBrowserShellModeStore()
   mode.configure({ isStandaloneWindow: false, platform: 'darwin' })
@@ -120,12 +120,20 @@ test('application bootstrap stops the controller when native policy becomes unav
   assert.equal(browserShortcutUpdates, 1)
   assert.equal(tabShortcutUpdates, 1)
   assert.equal(productShortcutUpdates, 1)
-  mode.reportUnavailable('native addon missing')
+  mode.reportUnavailable('native addon missing', 'attach')
+  assert.equal(mode.getSnapshot().mode, 'native')
   assert.equal(stops, 1)
   assert.equal(zoomStops, 1)
   assert.equal(browserShortcutStops, 1)
   assert.equal(tabShortcutStops, 1)
   assert.equal(productShortcutStops, 1)
+
+  mode.retry()
+  assert.equal(updates, 2)
+  assert.equal(zoomUpdates, 2)
+  assert.equal(browserShortcutUpdates, 2)
+  assert.equal(tabShortcutUpdates, 2)
+  assert.equal(productShortcutUpdates, 2)
 
   bootstrap.dispose()
   assert.equal(stops, 2)

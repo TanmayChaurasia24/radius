@@ -211,9 +211,11 @@ export type NativeBrowserShellApplicationActions =
   projectsById: RendererChatShellSnapshot['projectsById']
 }
 
+import type { NativeBrowserShellFailurePhase } from './native-browser-shell-mode'
+
 export interface NativeBrowserShellApplicationBinding {
   nativeSplitControlEnabled: boolean
-  onUnavailable: (reason: string) => void
+  onUnavailable: (reason: string, phase: NativeBrowserShellFailurePhase) => void
   tabsSource: NativeBrowserShellTabsSource
 }
 

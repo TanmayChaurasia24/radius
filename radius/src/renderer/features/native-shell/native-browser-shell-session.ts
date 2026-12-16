@@ -1,9 +1,11 @@
+import { redactDiagnosticText } from '@inspector/observability'
 import type {
   NativeBrowserShellCommandResult,
   NativeBrowserShellIntent,
   NativeBrowserShellState,
 } from '@shared/native-shell/contracts'
 import { getMainWindowClient, isMainOwnedWindow } from '@renderer/browser-runtime/window-session'
+import type { NativeBrowserShellFailurePhase } from './native-browser-shell-mode'
 import type { NativeBrowserShellIntentDispatchOutcome } from './native-browser-shell-intents'
 import {
   isExpectedNativeCommandRejection,
@@ -69,7 +71,7 @@ export interface NativeBrowserShellSessionOptions {
   onIntent: (
     intent: NativeBrowserShellIntent,
   ) => Promise<NativeBrowserShellIntentDispatchOutcome>
-  onUnavailable: (reason: string) => void
+  onUnavailable: (reason: string, phase: NativeBrowserShellFailurePhase) => void
   onWillHide?: () => void
 }
 
@@ -77,7 +79,7 @@ export interface NativeBrowserShellSessionBinding {
   onIntent: (
     intent: NativeBrowserShellIntent,
   ) => Promise<NativeBrowserShellIntentDispatchOutcome>
-  onUnavailable: (reason: string) => void
+  onUnavailable: (reason: string, phase: NativeBrowserShellFailurePhase) => void
   onWillHide?: () => void
   state: NativeBrowserShellState
 }
@@ -109,7 +111,7 @@ export class NativeBrowserShellSession {
   constructor(
     private readonly transport: NativeBrowserShellTransport,
     private readonly options: NativeBrowserShellSessionOptions,
-  ) {}
+  ) { }
 
   start(): void {
     if (this.active) return
@@ -132,14 +134,14 @@ export class NativeBrowserShellSession {
         if (!this.isCurrent(generation)) return
         this.shown = shown
         if (!shown) {
-          this.reportUnavailable('The native browser shell could not attach to this window.')
+          this.reportUnavailable('The native browser shell could not attach to this window.', 'attach')
           return
         }
         this.publishState()
       })
       .catch((error: unknown) => {
         if (!this.isCurrent(generation)) return
-        this.reportUnavailable(error instanceof Error ? error.message : String(error))
+        this.reportUnavailable(error instanceof Error ? error.message : String(error), 'attach')
       })
   }
 
@@ -160,7 +162,7 @@ export class NativeBrowserShellSession {
         if (!this.isCurrent(generation)) return
         this.updateInFlight = false
         if (!updated) {
-          this.reportUnavailable('The native browser shell could not apply its latest state.')
+          this.reportUnavailable('The native browser shell could not apply its latest state.', 'update')
           return
         }
         this.publishState()
@@ -168,7 +170,7 @@ export class NativeBrowserShellSession {
       .catch((error: unknown) => {
         if (!this.isCurrent(generation)) return
         this.updateInFlight = false
-        this.reportUnavailable(error instanceof Error ? error.message : String(error))
+        this.reportUnavailable(error instanceof Error ? error.message : String(error), 'update')
       })
   }
 
@@ -210,10 +212,15 @@ export class NativeBrowserShellSession {
     return this.active && this.generation === generation
   }
 
-  private reportUnavailable(reason: string): void {
+  private reportUnavailable(reason: string, phase: NativeBrowserShellFailurePhase): void {
     if (this.unavailable) return
     this.unavailable = true
-    this.options.onUnavailable(reason)
+    const sanitizedReason = redactDiagnosticText(reason.trim() || 'Native browser shell unavailable.')
+    console.error('[native-shell] native browser shell unavailable', {
+      phase,
+      reason: sanitizedReason,
+    })
+    this.options.onUnavailable(sanitizedReason, phase)
   }
 
   private acknowledge(
@@ -371,7 +378,7 @@ export class NativeBrowserShellSessionController {
   private bindingKey: string | null = null
   private session: NativeBrowserShellSession | null = null
 
-  constructor(private readonly transport: NativeBrowserShellTransport) {}
+  constructor(private readonly transport: NativeBrowserShellTransport) { }
 
   flush(): Promise<boolean> {
     return this.session?.flush() ?? Promise.resolve(false)
@@ -398,7 +405,7 @@ export class NativeBrowserShellSessionController {
       shellId: binding.state.shellId,
       getState: () => this.currentBinding().state,
       onIntent: (intent) => this.currentBinding().onIntent(intent),
-      onUnavailable: (reason) => this.currentBinding().onUnavailable(reason),
+      onUnavailable: (reason, phase) => this.currentBinding().onUnavailable(reason, phase),
       onWillHide: () => this.currentBinding().onWillHide?.(),
     })
     this.session.start()

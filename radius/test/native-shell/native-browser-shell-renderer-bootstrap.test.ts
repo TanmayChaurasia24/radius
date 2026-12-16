@@ -67,8 +67,7 @@ test('renderer bootstrap resolves window kind and native policy before publishin
   )
 
   assert.equal(await bootstrap.initialize({
-    allowLegacyReactFallback: true,
-    nativeShellPreference: 'native',
+    nativeSplitControlPreference: '1',
   }), context)
   assert.deepEqual(events, [
     'start-shortcut-transport',

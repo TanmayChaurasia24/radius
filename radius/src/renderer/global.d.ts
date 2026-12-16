@@ -583,7 +583,6 @@ declare global {
     readonly VITE_SIDEBAR_DRAG_DEBUG_ALWAYS?: string
     readonly VITE_RADIUS_TAB_FLICKER_DEBUG?: string
     readonly VITE_RADIUS_TAB_FLICKER_DEBUG_URL?: string
-    readonly VITE_RADIUS_NATIVE_SHELL?: string
     readonly VITE_RADIUS_NATIVE_SPLIT_CONTROL?: string
     readonly VITE_RADIUS_VERBOSE_CONTENTVIEW_FOCUS_DEBUG?: string
     readonly VITE_DISABLE_RENDERER_INSTANT_TAB_PREVIEW?: string

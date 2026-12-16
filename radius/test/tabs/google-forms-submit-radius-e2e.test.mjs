@@ -306,10 +306,6 @@ function launchRadius({ electronPath, userDataDir, cdpPort, vitePort }) {
     ELECTRON_EARLY_REGISTER_SCHEMES: '[{"scheme":"radius","privileges":{"standard":true,"secure":true,"supportFetchAPI":true,"corsEnabled":true}}]',
     ELECTRON_OS_CRYPT_APP_NAME: 'Radius Test',
     VITE_DEV_PORT: String(vitePort),
-    // These checks read the React shell's <contentview> elements and sidebar
-    // rows, which the default AppKit shell does not render; the test bridge
-    // lets a launch pick the React shell instead.
-    VITE_RADIUS_NATIVE_SHELL: '0',
     VITE_DISABLE_RENDERER_INSTANT_TAB_PREVIEW: '1',
     VITE_INSPECTOR_CHAT_BASE_URL: 'http://localhost:3090',
     MAIN_VITE_WORKOS_CLIENT_ID: process.env.MAIN_VITE_WORKOS_CLIENT_ID || 'client_test_radius_google_forms',
@@ -415,7 +411,7 @@ async function waitForGuestDiagnostics(hostClient, tabId, script, predicate, lab
 }
 
 function hostContentViewRectScript(tabId) {
-  return `(() => {
+  return `(async () => {
     const tabId = ${JSON.stringify(tabId)};
     const cv = Array.from(document.querySelectorAll('contentview')).find((candidate) => {
       try {
@@ -425,20 +421,23 @@ function hostContentViewRectScript(tabId) {
         return false;
       }
     });
-    if (!cv) throw new Error('missing contentview for tab ' + tabId);
-    const hostRect = cv.getBoundingClientRect();
+    const rect = cv
+      ? cv.getBoundingClientRect()
+      : (await window.browserShell.getNativeBrowserShellViewportDiagnosticsForTest(tabId))
+          ?.hostViewportRectOverride;
+    if (!rect) throw new Error('missing hosted viewport for tab ' + tabId);
     return {
-      left: Math.round(hostRect.left),
-      top: Math.round(hostRect.top),
-      width: Math.round(hostRect.width),
-      height: Math.round(hostRect.height),
+      left: Math.round(rect.left ?? rect.x),
+      top: Math.round(rect.top ?? rect.y),
+      width: Math.round(rect.width),
+      height: Math.round(rect.height),
     };
   })()`
 }
 
 async function guestPoint(hostClient, tabId, selector) {
   const [hostRect, guestRect] = await Promise.all([
-    hostClient.evaluate(hostContentViewRectScript(tabId)),
+    hostClient.evaluate(hostContentViewRectScript(tabId), { awaitPromise: true }),
     collectGuestDiagnostics(hostClient, tabId, `(() => {
       const node = document.querySelector(${JSON.stringify(selector)});
       if (!node) return null;

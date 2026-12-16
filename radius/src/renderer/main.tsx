@@ -143,7 +143,6 @@ async function bootstrapRenderer(): Promise<void> {
     )
     startRadiusWindowBootstrap(windowSession, {
       mainOwned: isMainOwnedWindow(),
-      nativeShellPreference: import.meta.env.VITE_RADIUS_NATIVE_SHELL,
       nativeSplitControlPreference: import.meta.env.VITE_RADIUS_NATIVE_SPLIT_CONTROL,
     })
 
@@ -255,8 +254,6 @@ async function bootstrapRenderer(): Promise<void> {
     startupDebug('renderer:browser-harness-cursor-initialized')
 
     await initializeWindowNativeBrowserShellRenderer({
-      allowLegacyReactFallback: window.browserShell.isTestBridgeEnabled,
-      nativeShellPreference: import.meta.env.VITE_RADIUS_NATIVE_SHELL,
       nativeSplitControlPreference: import.meta.env.VITE_RADIUS_NATIVE_SPLIT_CONTROL,
     })
     startupDebug('renderer:native-shell-initialized')

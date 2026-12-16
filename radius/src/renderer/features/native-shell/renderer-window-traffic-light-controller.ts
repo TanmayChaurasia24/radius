@@ -1,6 +1,5 @@
 import type { RendererNativeBrowserShellModeSnapshot } from './native-browser-shell-mode'
 import type { RendererWindowContextSnapshot } from './renderer-window-context-store'
-import type { RendererTabLayoutPreferenceSnapshot } from '@renderer/features/tabs/state/renderer-tab-layout-preference-store'
 
 interface ReadableStore<T> {
   getSnapshot: () => T
@@ -13,9 +12,9 @@ export interface RendererWindowTrafficLightHost {
 }
 
 /**
- * Keeps Electron's legacy traffic lights coherent while React fallback chrome
- * is active. AppKit owns them in native mode, so this controller deliberately
- * releases presentation authority whenever the native shell is selected.
+ * Keeps Electron's window traffic lights coherent for standalone compatibility
+ * windows and restores them if the AppKit shell reports a runtime failure.
+ * While AppKit is active and healthy, AppKit owns traffic-light presentation.
  */
 export class RendererWindowTrafficLightController {
   private lastVisible: boolean | null = null
@@ -25,9 +24,8 @@ export class RendererWindowTrafficLightController {
     private readonly host: RendererWindowTrafficLightHost,
     private readonly windowContext: ReadableStore<RendererWindowContextSnapshot>,
     private readonly mode: ReadableStore<RendererNativeBrowserShellModeSnapshot>,
-    private readonly tabLayout: ReadableStore<RendererTabLayoutPreferenceSnapshot>,
   ) {
-    this.unsubscribers = [windowContext, mode, tabLayout].map((store) => (
+    this.unsubscribers = [windowContext, mode].map((store) => (
       store.subscribe(this.reconcile)
     ))
     this.reconcile()
@@ -38,13 +36,15 @@ export class RendererWindowTrafficLightController {
   }
 
   private readonly reconcile = (): void => {
-    if (this.mode.getSnapshot().mode === 'native') {
+    const modeSnapshot = this.mode.getSnapshot()
+    if (modeSnapshot.mode === 'native' && modeSnapshot.failure === null) {
       this.lastVisible = null
       return
     }
     const context = this.windowContext.getSnapshot().context
-    const visible = context.mode !== 'pwa'
-      && !(context.mode === 'browser' && this.tabLayout.getSnapshot().layout === 'sidebar')
+    // Restore standard window controls when native chrome fails so the window
+    // remains closeable/minimizable without falling back to the React sidebar.
+    const visible = modeSnapshot.mode === 'native' || context.mode !== 'pwa'
     if (visible === this.lastVisible) return
     this.lastVisible = visible
     void this.host.setVisible(visible).catch((error) => {

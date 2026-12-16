@@ -26,9 +26,7 @@ import { ensureWindowRendererApplicationShortcutService } from '@renderer/lib/sh
 
 export type NativeBrowserShellRendererBootstrapConfiguration = Pick<
   RendererNativeBrowserShellModeConfiguration,
-  | 'allowLegacyReactFallback'
-  | 'nativeShellPreference'
-  | 'nativeSplitControlPreference'
+  'nativeSplitControlPreference'
 >
 
 export interface NativeBrowserShellRendererBootstrapHost {
@@ -128,7 +126,6 @@ function ensureWindowTrafficLightController(): void {
     },
     rendererWindowContextStore,
     rendererNativeBrowserShellModeStore,
-    rendererTabLayoutPreferenceStore,
   )
 }
 

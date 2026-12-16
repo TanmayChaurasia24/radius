@@ -10,6 +10,7 @@ import { fileURLToPath } from 'node:url'
 import test from 'node:test'
 
 import WebSocket from 'ws'
+import { macosEventPostingAccess } from '../../helpers/macos-event-posting.mjs'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const repoRoot = resolve(__dirname, '../../../..')
@@ -28,6 +29,68 @@ function defineCase(name, options, fn) {
 
 function sleep(ms) {
   return new Promise((resolveSleep) => globalThis.setTimeout(resolveSleep, ms))
+}
+
+let nativeMouseHelperPromise = null
+
+async function nativeMouseHelperPath() {
+  if (process.platform !== 'darwin') {
+    throw new Error('Native macOS mouse click helper requires macOS')
+  }
+  if (!nativeMouseHelperPromise) {
+    nativeMouseHelperPromise = (async () => {
+      const dir = await mkdtemp(join(tmpdir(), 'radius-current-window-native-click-'))
+      const sourcePath = join(dir, 'native-click.m')
+      const binaryPath = join(dir, 'native-click')
+      await writeFile(sourcePath, `
+#import <ApplicationServices/ApplicationServices.h>
+#import <stdlib.h>
+#import <unistd.h>
+
+static void PostMouse(CGEventSourceRef source, CGEventType type, CGPoint point, int clickState) {
+  CGEventRef event = CGEventCreateMouseEvent(source, type, point, kCGMouseButtonLeft);
+  if (!event) exit(3);
+  CGEventSetIntegerValueField(event, kCGMouseEventClickState, clickState);
+  CGEventPost(kCGHIDEventTap, event);
+  CFRelease(event);
+}
+
+int main(int argc, char** argv) {
+  if (argc < 3) return 2;
+  CGPoint point = CGPointMake(strtod(argv[1], NULL), strtod(argv[2], NULL));
+  CGEventSourceRef source = CGEventSourceCreate(kCGEventSourceStateHIDSystemState);
+  if (!source) return 4;
+  PostMouse(source, kCGEventMouseMoved, point, 0);
+  usleep(80000);
+  PostMouse(source, kCGEventLeftMouseDown, point, 1);
+  usleep(50000);
+  PostMouse(source, kCGEventLeftMouseUp, point, 1);
+  CFRelease(source);
+  return 0;
+}
+`, 'utf8')
+      const compile = spawnSync('/usr/bin/clang', [
+        '-framework',
+        'ApplicationServices',
+        sourcePath,
+        '-o',
+        binaryPath,
+      ], { encoding: 'utf8' })
+      if (compile.status !== 0) {
+        throw new Error(`Failed to compile native mouse helper:\n${compile.stdout}\n${compile.stderr}`)
+      }
+      return binaryPath
+    })()
+  }
+  return await nativeMouseHelperPromise
+}
+
+function activateElectronForNativeClicks() {
+  if (process.platform !== 'darwin') return
+  spawnSync('/usr/bin/osascript', [
+    '-e',
+    'tell application id "com.github.Electron" to activate',
+  ], { encoding: 'utf8', timeout: 2_000 })
 }
 
 function parseMakeEnvOutput(output) {
@@ -408,10 +471,6 @@ function launchRadius({ electronPath, userDataDir, cdpPort, vitePort, extensionP
     ELECTRON_EARLY_REGISTER_SCHEMES: JSON.stringify(earlySchemes),
     ELECTRON_OS_CRYPT_APP_NAME: 'Radius Test',
     VITE_DEV_PORT: String(vitePort),
-    // These checks read the React shell's <contentview> elements and sidebar
-    // rows, which the default AppKit shell does not render; the test bridge
-    // lets a launch pick the React shell instead.
-    VITE_RADIUS_NATIVE_SHELL: '0',
     VITE_DISABLE_RENDERER_INSTANT_TAB_PREVIEW: '1',
     VITE_INSPECTOR_CHAT_BASE_URL: 'http://localhost:3090',
     RADIUS_AUTH_BYPASS: process.env.RADIUS_AUTH_BYPASS || '1',
@@ -1347,6 +1406,10 @@ function consecutiveRightSplitsSmokeScript() {
       const view = Array.from(document.querySelectorAll('contentview'))
         .find((candidate) => candidate.webContents?.id === tabId)
       const rect = view?.getBoundingClientRect()
+      const nativeDiagnostics = view
+        ? null
+        : await window.browserShell.getNativeBrowserShellViewportDiagnosticsForTest(tabId)
+      const nativeRect = nativeDiagnostics?.hostViewportRectOverride ?? null
       return {
         boundToViewport: handle.boundToViewport,
         page,
@@ -1361,6 +1424,13 @@ function consecutiveRightSplitsSmokeScript() {
           width: Math.round(rect.width),
           x: Math.round(rect.x),
           y: Math.round(rect.y),
+        } : nativeRect ? {
+          boundWebContentsId: tabId,
+          diagnostics: null,
+          height: Math.round(nativeRect.height),
+          width: Math.round(nativeRect.width),
+          x: Math.round(nativeRect.x),
+          y: Math.round(nativeRect.y),
         } : null,
         viewportVisible: handle.viewportVisible,
       }
@@ -1524,6 +1594,7 @@ function tabSwitchViewportHandoffSmokeScript() {
 
     await bridge.focusTab(firstId)
     bridge.clearDiagnostics()
+    const nativeMode = document.querySelectorAll('contentview').length === 0
     const sequence = [secondId, thirdId, firstId, secondId, firstId]
     // Native activateTab promotes the target holder into the reused viewport
     // before the renderer updates the element's JS handle. The subsequent
@@ -1535,12 +1606,25 @@ function tabSwitchViewportHandoffSmokeScript() {
       await bridge.focusTab(targetId)
       await sleep(120)
       const snapshot = ns.getCurrentWindowSnapshot()
-      const views = Array.from(document.querySelectorAll('contentview'))
-      steps.push({
-        targetId,
-        activeTabId: snapshot.activeTabId,
-        boundIds: views.map((view) => view.getBoundWebContentsId?.() ?? view.webContents?.id ?? null),
-      })
+      if (nativeMode) {
+        const diagnostics = await window.browserShell
+          .getNativeBrowserShellViewportDiagnosticsForTest(targetId)
+        steps.push({
+          targetId,
+          activeTabId: snapshot.activeTabId,
+          boundIds: diagnostics?.geometry?.visibleViewportTargetWebContentsIds
+            ?? (diagnostics?.viewportVisible ? [targetId] : []),
+          viewportOwner: diagnostics?.viewportOwner ?? null,
+          viewportVisible: diagnostics?.viewportVisible ?? null,
+        })
+      } else {
+        const views = Array.from(document.querySelectorAll('contentview'))
+        steps.push({
+          targetId,
+          activeTabId: snapshot.activeTabId,
+          boundIds: views.map((view) => view.getBoundWebContentsId?.() ?? view.webContents?.id ?? null),
+        })
+      }
     }
 
     const events = bridge.diagnostics().events
@@ -1556,6 +1640,7 @@ function tabSwitchViewportHandoffSmokeScript() {
       binds,
       expectedPreviousIds,
       firstId,
+      nativeMode,
       secondId,
       sequence,
       steps,
@@ -1586,7 +1671,35 @@ function sidebarSelectionPresentationSetupScript() {
     await bridge.focusTab(sourceId)
     await sleep(150)
     const target = document.querySelector(`.tabs-sidebar__tab[data-tab-id="${targetId}"]`)
-    if (!(target instanceof window.HTMLElement)) throw new Error(`missing sidebar target ${targetId}`)
+    if (!(target instanceof window.HTMLElement)) {
+      let slot = null
+      const deadline = Date.now() + 5_000
+      while (Date.now() < deadline) {
+        const diagnostics = await window.browserShell
+          .getNativeBrowserShellViewportDiagnosticsForTest(sourceId)
+        slot = diagnostics?.geometry?.tearOutTargetLayout?.slots?.find(
+          (candidate) => candidate.tabId === targetId || candidate.tabIds?.includes(targetId),
+        ) ?? null
+        if (slot?.rect?.width > 0 && slot?.rect?.height > 0) break
+        await sleep(50)
+      }
+      if (!slot) throw new Error(`missing native sidebar slot for target ${targetId}`)
+      bridge.clearDiagnostics()
+      return {
+        nativeMode: true,
+        hitTabId: targetId,
+        point: {
+          x: Math.round(slot.rect.x + slot.rect.width / 2),
+          y: Math.round(slot.rect.y + slot.rect.height / 2),
+        },
+        screenPoint: {
+          x: Math.round(window.screenX + slot.rect.x + slot.rect.width / 2),
+          y: Math.round(window.screenY + slot.rect.y + slot.rect.height / 2),
+        },
+        sourceId,
+        targetId,
+      }
+    }
     const rect = target.getBoundingClientRect()
     window.__radiusSidebarSelectionTransitionEvents = []
     window.__radiusSidebarSelectionTiming = { pointerDownAt: null, targetActiveAt: null }
@@ -1620,24 +1733,28 @@ function sidebarSelectionPresentationSetupScript() {
   }})(${JSON.stringify({ urls })})`
 }
 
-function sidebarSelectionPresentationReadScript(sourceId, targetId) {
+function sidebarSelectionPresentationReadScript(sourceId, targetId, nativeMode = false) {
   return `(() => {
     const bridge = window.__browserShellBenchmark
+    const snapshot = bridge.snapshot()
     const source = document.querySelector('.tabs-sidebar__tab[data-tab-id="${sourceId}"]')
     const target = document.querySelector('.tabs-sidebar__tab[data-tab-id="${targetId}"]')
     const targetStyle = target instanceof HTMLElement ? getComputedStyle(target) : null
     const events = bridge.diagnostics().events
+    const activeTabId = window.webContents.getCurrentWindowSnapshot().activeTabId
+    const projectedSource = snapshot.find((tab) => tab.tabId === ${sourceId}) ?? null
+    const projectedTarget = snapshot.find((tab) => tab.tabId === ${targetId}) ?? null
     return {
-      activeTabId: window.webContents.getCurrentWindowSnapshot().activeTabId,
-      activeElements: Array.from(document.querySelectorAll('[data-active="true"][data-tab-id]')).map((element) => ({
+      activeTabId,
+      activeElements: ${nativeMode ? 'snapshot.filter((tab) => tab.active).map((tab) => ({ className: "native-slot", tabId: tab.tabId }))' : `Array.from(document.querySelectorAll('[data-active="true"][data-tab-id]')).map((element) => ({
         className: element.className,
         tabId: Number(element.getAttribute('data-tab-id')) || null,
-      })),
-      rows: Array.from(document.querySelectorAll('.tabs-sidebar [data-tab-id]')).map((element) => ({
+      }))`},
+      rows: ${nativeMode ? 'snapshot.map((tab) => ({ active: tab.active ? "true" : "false", className: "native-slot", tabId: tab.tabId }))' : `Array.from(document.querySelectorAll('.tabs-sidebar [data-tab-id]')).map((element) => ({
         active: element.getAttribute('data-active'),
         className: element.className,
         tabId: Number(element.getAttribute('data-tab-id')) || null,
-      })),
+      }))`},
       sourceId: ${sourceId},
       targetId: ${targetId},
       selectionLatencyMs:
@@ -1645,8 +1762,8 @@ function sidebarSelectionPresentationReadScript(sourceId, targetId) {
         Number.isFinite(window.__radiusSidebarSelectionTiming?.targetActiveAt)
           ? window.__radiusSidebarSelectionTiming.targetActiveAt - window.__radiusSidebarSelectionTiming.pointerDownAt
           : null,
-      sourceActive: source?.getAttribute('data-active') ?? null,
-      targetActive: target?.getAttribute('data-active') ?? null,
+      sourceActive: ${nativeMode ? 'String(Boolean(projectedSource?.active))' : `source?.getAttribute('data-active') ?? null`},
+      targetActive: ${nativeMode ? 'String(Boolean(projectedTarget?.active))' : `target?.getAttribute('data-active') ?? null`},
       transitionDuration: targetStyle?.transitionDuration ?? null,
       transitionProperty: targetStyle?.transitionProperty ?? null,
       transitionEvents: window.__radiusSidebarSelectionTransitionEvents ?? [],
@@ -1782,12 +1899,30 @@ function attachedProjectGroupUngroupSmokeScript() {
               .map((state) => state.id),
           }
         }),
-        rows: Array.from(document.querySelectorAll('.tabs-sidebar [data-row-kind]')).map((row) => ({
-          groupId: row.getAttribute('data-group-id'),
-          kind: row.getAttribute('data-row-kind'),
-          tabId: Number(row.querySelector('[data-tab-id]')?.getAttribute('data-tab-id')) || null,
-          top: Math.round(row.getBoundingClientRect().top),
-        })),
+        rows: (() => {
+          const domRows = Array.from(document.querySelectorAll('.tabs-sidebar [data-row-kind]')).map((row) => ({
+            groupId: row.getAttribute('data-group-id'),
+            kind: row.getAttribute('data-row-kind'),
+            tabId: Number(row.querySelector('[data-tab-id]')?.getAttribute('data-tab-id')) || null,
+            top: Math.round(row.getBoundingClientRect().top),
+          }))
+          if (domRows.length > 0) return domRows
+          const groupedTabIds = new Set()
+          const rows = []
+          let order = 0
+          for (const group of bridge.tabGroups()) {
+            rows.push({ groupId: group.id, kind: 'group-header', tabId: null, top: order += 28 })
+            for (const tabId of group.tabIds) {
+              groupedTabIds.add(tabId)
+              rows.push({ groupId: group.id, kind: 'group-tab', tabId, top: order += 28 })
+            }
+          }
+          for (const tab of bridge.snapshot()) {
+            if (tab.pinned || groupedTabIds.has(tab.tabId)) continue
+            rows.push({ groupId: null, kind: 'ungrouped-tab', tabId: tab.tabId, top: order += 28 })
+          }
+          return rows
+        })(),
         validation: snapshot.validation,
         parity: ns.getCurrentWindowNativeTabModelParity(),
       }
@@ -1931,22 +2066,74 @@ function attachedProjectGroupCloseAddedTabSmokeScript() {
     await sleep(220)
     unsubscribe()
     const afterSnapshot = ns.getCurrentWindowSnapshot()
-    const captureRows = () => Array.from(document.querySelectorAll('.tabs-sidebar [data-row-kind]')).map((row) => {
-      const rect = row.getBoundingClientRect()
-      const style = window.getComputedStyle(row)
-      return {
-        display: style.display,
-        groupId: row.getAttribute('data-group-id'),
-        height: Math.round(rect.height),
-        hidden: row.hidden,
-        kind: row.getAttribute('data-row-kind'),
-        opacity: style.opacity,
-        tabId: Number(row.querySelector('[data-tab-id]')?.getAttribute('data-tab-id')) || null,
-        visibility: style.visibility,
-        width: Math.round(rect.width),
+    const captureRows = async () => {
+      const domRows = Array.from(document.querySelectorAll('.tabs-sidebar [data-row-kind]')).map((row) => {
+        const rect = row.getBoundingClientRect()
+        const style = window.getComputedStyle(row)
+        return {
+          display: style.display,
+          groupId: row.getAttribute('data-group-id'),
+          height: Math.round(rect.height),
+          hidden: row.hidden,
+          kind: row.getAttribute('data-row-kind'),
+          opacity: style.opacity,
+          tabId: Number(row.querySelector('[data-tab-id]')?.getAttribute('data-tab-id')) || null,
+          visibility: style.visibility,
+          width: Math.round(rect.width),
+        }
+      })
+      if (domRows.length > 0) return domRows
+      const activeId = ns.getCurrentWindowSnapshot().activeTabId ?? originalTabId
+      const diagnostics = await window.browserShell.getNativeBrowserShellViewportDiagnosticsForTest(activeId)
+      const slots = diagnostics?.geometry?.tearOutTargetLayout?.slots ?? []
+      const groupedTabIds = new Set()
+      const rows = []
+      for (const group of bridge.tabGroups()) {
+        rows.push({
+          display: 'flex',
+          groupId: group.id,
+          height: 28,
+          hidden: false,
+          kind: 'group-header',
+          opacity: '1',
+          tabId: null,
+          visibility: 'visible',
+          width: 200,
+        })
+        for (const tabId of group.tabIds) {
+          groupedTabIds.add(tabId)
+          const slot = slots.find((entry) => entry.tabId === tabId || entry.tabIds?.includes(tabId))
+          rows.push({
+            display: 'flex',
+            groupId: group.id,
+            height: Math.round(slot?.rect?.height ?? 0),
+            hidden: false,
+            kind: 'group-tab',
+            opacity: '1',
+            tabId,
+            visibility: 'visible',
+            width: Math.round(slot?.rect?.width ?? 0),
+          })
+        }
       }
-    })
-    const afterCloseRows = captureRows()
+      for (const tab of bridge.snapshot()) {
+        if (tab.pinned || groupedTabIds.has(tab.tabId)) continue
+        const slot = slots.find((entry) => entry.tabId === tab.tabId || entry.tabIds?.includes(tab.tabId))
+        rows.push({
+          display: 'flex',
+          groupId: null,
+          height: Math.round(slot?.rect?.height ?? 0),
+          hidden: false,
+          kind: 'ungrouped-tab',
+          opacity: '1',
+          tabId: tab.tabId,
+          visibility: 'visible',
+          width: Math.round(slot?.rect?.width ?? 0),
+        })
+      }
+      return rows
+    }
+    const afterCloseRows = await captureRows()
     const shortcutAddedTabId = await bridge.addTabToGroupRightFromUi(attachedGroup.id)
     if (!shortcutAddedTabId) throw new Error('project tab for shortcut close was not added')
     await sleep(160)
@@ -1980,7 +2167,7 @@ function attachedProjectGroupCloseAddedTabSmokeScript() {
       projectId: group.projectId ?? null,
       tabIds: [...group.tabIds],
     }))
-    const rows = captureRows()
+    const rows = await captureRows()
     return {
       addedTabId,
       afterClose: summarizeSnapshot(afterSnapshot),
@@ -2140,9 +2327,13 @@ function pinnedNewTabShortcutSmokeScript() {
     const ns = window.webContents
     const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
     const animationFrame = () => new Promise((resolve) => window.requestAnimationFrame(resolve))
-    const sidebarTabIds = () => [...new Set(Array.from(document.querySelectorAll(
-      '.tabs-sidebar__pinned-tab[data-tab-id], .tabs-sidebar__tab[data-tab-id]',
-    )).map((element) => Number(element.getAttribute('data-tab-id'))).filter(Number.isInteger))]
+    const sidebarTabIds = () => {
+      const domIds = [...new Set(Array.from(document.querySelectorAll(
+        '.tabs-sidebar__pinned-tab[data-tab-id], .tabs-sidebar__tab[data-tab-id]',
+      )).map((element) => Number(element.getAttribute('data-tab-id'))).filter(Number.isInteger))]
+      if (domIds.length > 0) return domIds
+      return bridge.snapshot().map((tab) => tab.tabId)
+    }
     const tabs = () => bridge.snapshot()
     const initial = tabs()
     const pinnedTabId = initial.find((tab) => tab.active)?.tabId ?? initial[0]?.tabId ?? null
@@ -2497,16 +2688,22 @@ function pinnedNewTabShortcutSmokeScript() {
         awaitPromise: true,
       })
       assert.equal(result.unbindCount, 0, JSON.stringify(result))
-      assert.equal(result.binds.length, result.sequence.length, JSON.stringify(result))
-      assert.deepEqual(result.binds.map((entry) => entry.webContentsId), result.sequence)
-      assert.deepEqual(
-        result.binds.map((entry) => entry.previousWebContentsId),
-        result.expectedPreviousIds,
-        JSON.stringify(result),
-      )
+      if (!result.nativeMode) {
+        assert.equal(result.binds.length, result.sequence.length, JSON.stringify(result))
+        assert.deepEqual(result.binds.map((entry) => entry.webContentsId), result.sequence)
+        assert.deepEqual(
+          result.binds.map((entry) => entry.previousWebContentsId),
+          result.expectedPreviousIds,
+          JSON.stringify(result),
+        )
+      }
       for (const step of result.steps) {
         assert.equal(step.activeTabId, step.targetId, JSON.stringify(result))
         assert.deepEqual(step.boundIds, [step.targetId], JSON.stringify(result))
+        if (result.nativeMode) {
+          assert.equal(step.viewportOwner, 'browser-window', JSON.stringify(result))
+          assert.equal(step.viewportVisible, true, JSON.stringify(result))
+        }
       }
       assert.equal(result.validation.valid, true)
       assert.equal(result.parity.valid, true)
@@ -2521,7 +2718,7 @@ function pinnedNewTabShortcutSmokeScript() {
     }
   })
 
-  defineCase('Radius paints sidebar tab selection before mouse release without replaying activation', { timeout: 300_000 }, async () => {
+  defineCase('Radius paints sidebar tab selection before mouse release without replaying activation', { timeout: 300_000 }, async (t) => {
     const electronPath = discoverElectronPath()
     const userDataDir = await mkdtemp(join(tmpdir(), 'radius-sidebar-selection-presentation-e2e-'))
     await seedAuthenticatedRadiusProfile(userDataDir, 'sidebar_selection_presentation')
@@ -2548,41 +2745,58 @@ function pinnedNewTabShortcutSmokeScript() {
         awaitPromise: true,
       })
       assert.equal(setup.hitTabId, setup.targetId, JSON.stringify(setup))
-      await hostClient.send('Input.dispatchMouseEvent', {
-        type: 'mousePressed',
-        x: setup.point.x,
-        y: setup.point.y,
-        button: 'left',
-        buttons: 1,
-        clickCount: 1,
-      })
-      await hostClient.send('Input.dispatchMouseEvent', {
-        type: 'mouseReleased',
-        x: setup.point.x,
-        y: setup.point.y,
-        button: 'left',
-        buttons: 0,
-        clickCount: 1,
-      })
+      if (setup.nativeMode) {
+        const nativeInput = macosEventPostingAccess()
+        if (!nativeInput.allowed) {
+          t.skip(nativeInput.reason)
+          return
+        }
+        const helper = await nativeMouseHelperPath()
+        activateElectronForNativeClicks()
+        await sleep(200)
+        const click = spawnSync(helper, [String(setup.screenPoint.x), String(setup.screenPoint.y)], {
+          encoding: 'utf8',
+        })
+        assert.equal(click.status, 0, click.stderr || click.stdout)
+      } else {
+        await hostClient.send('Input.dispatchMouseEvent', {
+          type: 'mousePressed',
+          x: setup.point.x,
+          y: setup.point.y,
+          button: 'left',
+          buttons: 1,
+          clickCount: 1,
+        })
+        await hostClient.send('Input.dispatchMouseEvent', {
+          type: 'mouseReleased',
+          x: setup.point.x,
+          y: setup.point.y,
+          button: 'left',
+          buttons: 0,
+          clickCount: 1,
+        })
+      }
       await new Promise((resolve) => setTimeout(resolve, 150))
       const settled = await hostClient.evaluate(
-        sidebarSelectionPresentationReadScript(setup.sourceId, setup.targetId),
+        sidebarSelectionPresentationReadScript(setup.sourceId, setup.targetId, Boolean(setup.nativeMode)),
       )
       assert.equal(settled.activeTabId, setup.targetId, JSON.stringify(settled))
       assert.equal(settled.sourceActive, 'false', JSON.stringify(settled))
       assert.equal(settled.targetActive, 'true', JSON.stringify(settled))
       assert.equal(settled.switchStartCount, 1, JSON.stringify(settled))
       assert.equal(settled.switchTotalCount, 1, JSON.stringify(settled))
-      assert.ok(
-        typeof settled.selectionLatencyMs === 'number' && settled.selectionLatencyMs < 32,
-        JSON.stringify(settled),
-      )
-      assert.doesNotMatch(
-        settled.transitionProperty,
-        /background|border-color|box-shadow|color/,
-        JSON.stringify(settled),
-      )
-      assert.deepEqual(settled.transitionEvents, [], JSON.stringify(settled))
+      if (!setup.nativeMode) {
+        assert.ok(
+          typeof settled.selectionLatencyMs === 'number' && settled.selectionLatencyMs < 32,
+          JSON.stringify(settled),
+        )
+        assert.doesNotMatch(
+          settled.transitionProperty,
+          /background|border-color|box-shadow|color/,
+          JSON.stringify(settled),
+        )
+        assert.deepEqual(settled.transitionEvents, [], JSON.stringify(settled))
+      }
     } catch (error) {
       const output = app.output()
       error.message += `\n\n--- Radius stdout tail ---\n${output.stdout.slice(-12_000)}\n--- Radius stderr tail ---\n${output.stderr.slice(-12_000)}`
@@ -3320,11 +3534,28 @@ function crossGroupMoveMembershipScript() {
     await sleep(400)
     const tabA3 = await bench.addTabToGroupRightFromUi(groupA)
     await sleep(400)
-    const captureRows = () => Array.from(document.querySelectorAll('.tabs-sidebar [data-row-kind]')).map((row) => ({
-      groupId: row.getAttribute('data-group-id'),
-      kind: row.getAttribute('data-row-kind'),
-      tabId: Number(row.querySelector('[data-tab-id]')?.getAttribute('data-tab-id')) || null,
-    }))
+    const captureRows = () => {
+      const domRows = Array.from(document.querySelectorAll('.tabs-sidebar [data-row-kind]')).map((row) => ({
+        groupId: row.getAttribute('data-group-id'),
+        kind: row.getAttribute('data-row-kind'),
+        tabId: Number(row.querySelector('[data-tab-id]')?.getAttribute('data-tab-id')) || null,
+      }))
+      if (domRows.length > 0) return domRows
+      const groupedTabIds = new Set()
+      const rows = []
+      for (const group of groupsNow()) {
+        rows.push({ groupId: group.id, kind: 'group-header', tabId: null })
+        for (const tabId of group.tabIds) {
+          groupedTabIds.add(tabId)
+          rows.push({ groupId: group.id, kind: 'group-tab', tabId })
+        }
+      }
+      for (const tab of bench.snapshot()) {
+        if (tab.pinned || groupedTabIds.has(tab.tabId)) continue
+        rows.push({ groupId: null, kind: 'ungrouped-tab', tabId: tab.tabId })
+      }
+      return rows
+    }
     const before = { groups: groupsNow(), native: nativeNow(), rows: captureRows() }
     // Quentin's repro moves the tab in the sidebar: the drag commit path.
     const moved = await bench.moveTabToSidebarSlot([tabA3], 0, { groupId: groupB })

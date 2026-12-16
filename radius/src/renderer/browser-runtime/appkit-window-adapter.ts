@@ -10,6 +10,7 @@ import {
 import { EMPTY_NATIVE_PANE_TOOLBAR_LAYOUT } from '@renderer/features/native-shell/native-single-pane-layout-store'
 import { flattenLeaves } from '@renderer/features/tabs/lib/tab-slots'
 import type { NativeBrowserShellSessionController } from '@renderer/features/native-shell/native-browser-shell-session'
+import type { NativeBrowserShellFailurePhase } from '@renderer/features/native-shell/native-browser-shell-mode'
 import type { NativeBrowserShellIntentDispatchOutcome } from '@renderer/features/native-shell/native-browser-shell-intents'
 
 export interface AppKitWindowPresentation {
@@ -38,7 +39,7 @@ export class AppKitWindowAdapter {
     private readonly runtime: NativeWindowSession,
     private readonly shell: Pick<NativeBrowserShellSessionController, 'update' | 'stop' | 'flush'>,
     private presentation: AppKitWindowPresentation,
-    private readonly onUnavailable: (reason: string) => void,
+    private readonly onUnavailable: (reason: string, phase: NativeBrowserShellFailurePhase) => void,
   ) {
     this.snapshot = runtime.getNativeSnapshot()
   }

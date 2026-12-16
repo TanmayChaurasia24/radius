@@ -4,17 +4,12 @@ import test from 'node:test'
 import { RendererNativeBrowserShellModeStore } from '../../src/renderer/features/native-shell/native-browser-shell-mode.ts'
 import { RendererWindowContextStore } from '../../src/renderer/features/native-shell/renderer-window-context-store.ts'
 import { RendererWindowTrafficLightController } from '../../src/renderer/features/native-shell/renderer-window-traffic-light-controller.ts'
-import { RendererTabLayoutPreferenceStore } from '../../src/renderer/features/tabs/state/renderer-tab-layout-preference-store.ts'
 
-test('traffic-light controller serves React fallback and yields to AppKit', async () => {
+test('traffic-light controller yields to AppKit, restores controls on failure, and serves compatibility windows', async () => {
   const context = new RendererWindowContextStore()
   const mode = new RendererNativeBrowserShellModeStore()
-  const tabLayout = new RendererTabLayoutPreferenceStore()
-  tabLayout.resolve('sidebar')
   mode.configure({
-    allowLegacyReactFallback: true,
     isStandaloneWindow: false,
-    nativeShellPreference: 'react',
     platform: 'darwin',
   })
   const visibility: boolean[] = []
@@ -27,23 +22,32 @@ test('traffic-light controller serves React fallback and yields to AppKit', asyn
     },
     context,
     mode,
-    tabLayout,
   )
-  assert.deepEqual(visibility, [false])
-  tabLayout.resolve('sidebar', true)
-  assert.deepEqual(visibility, [false])
+  assert.deepEqual(visibility, [])
+
+  mode.reportUnavailable('attach failed', 'attach')
+  assert.deepEqual(visibility, [true])
+
+  mode.retry()
+  assert.deepEqual(visibility, [true])
+
+  mode.reportUnavailable('update failed', 'update')
+  assert.deepEqual(visibility, [true, true])
+
+  context.resolve({ appId: 'app-1', mode: 'pwa', url: 'https://example.com/app' })
+  mode.configure({
+    isStandaloneWindow: true,
+    pagePopupWindow: false,
+    platform: 'darwin',
+  })
+  assert.deepEqual(visibility, [true, true, false])
 
   mode.configure({
     isStandaloneWindow: false,
-    nativeShellPreference: 'native',
-    platform: 'darwin',
+    platform: 'linux',
   })
-  context.resolve({ mode: 'page-popup', url: 'https://example.com/popup' })
-  assert.deepEqual(visibility, [false])
-  mode.reportUnavailable('native shell unavailable')
-  assert.deepEqual(visibility, [false, true])
-  context.resolve({ appId: 'app-1', mode: 'pwa', url: 'https://example.com/app' })
-  assert.deepEqual(visibility, [false, true, false])
+  context.resolve({ mode: 'browser' })
+  assert.deepEqual(visibility, [true, true, false, true])
 
   controller.dispose()
 })

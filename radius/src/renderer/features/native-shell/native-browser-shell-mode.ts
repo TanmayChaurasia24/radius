@@ -1,61 +1,41 @@
-export type NativeBrowserShellPreference = 'auto' | 'native' | 'react'
+import { redactDiagnosticText } from '@inspector/observability'
 
 export type NativeBrowserShellModeReason =
   | 'default-native'
-  | 'forced-native'
-  | 'forced-react'
-  | 'react-fallback-disabled'
-  | 'runtime-unavailable'
   | 'standalone-window'
   | 'unsupported-platform'
 
+export type NativeBrowserShellFailurePhase = 'attach' | 'update'
+
+export interface NativeBrowserShellFailure {
+  phase: NativeBrowserShellFailurePhase
+  reason: string
+}
+
 export interface NativeBrowserShellModeResolution {
   mode: 'native' | 'react'
-  preference: NativeBrowserShellPreference
   reason: NativeBrowserShellModeReason
 }
 
 export interface ResolveNativeBrowserShellModeOptions {
-  allowLegacyReactFallback?: boolean
   isStandaloneWindow: boolean
   pagePopupWindow?: boolean
   platform: string
-  runtimeUnavailableReason?: string | null
-  value?: unknown
 }
 
 export interface RendererNativeBrowserShellModeConfiguration {
-  allowLegacyReactFallback?: boolean
   isStandaloneWindow: boolean
   pagePopupWindow?: boolean
-  nativeShellPreference?: unknown
   nativeSplitControlPreference?: unknown
   platform: string
 }
 
 export interface RendererNativeBrowserShellModeSnapshot
   extends NativeBrowserShellModeResolution {
+  failure: NativeBrowserShellFailure | null
   nativeSplitControlEnabled: boolean
+  recoveryAttempt: number
   revision: number
-}
-
-export function normalizeNativeBrowserShellPreference(
-  value: unknown,
-): NativeBrowserShellPreference {
-  const normalized = typeof value === 'string' ? value.trim().toLowerCase() : ''
-  if (normalized === '1' || normalized === 'true' || normalized === 'native' || normalized === 'on') {
-    return 'native'
-  }
-  if (
-    normalized === '0'
-    || normalized === 'false'
-    || normalized === 'react'
-    || normalized === 'legacy'
-    || normalized === 'off'
-  ) {
-    return 'react'
-  }
-  return 'auto'
 }
 
 export function resolveNativeSplitControlEnabled(
@@ -73,60 +53,48 @@ export function resolveNativeSplitControlEnabled(
 }
 
 /**
- * AppKit is the default sidebar presentation on macOS. This resolver is kept
- * pure so release tests can prove every fallback without loading the native
- * addon or creating a browser window.
+ * AppKit owns regular browser windows and page popups on macOS without a React
+ * sidebar fallback. This resolver is kept pure so release tests can prove
+ * platform and standalone-window routing without loading the native addon.
  */
 export function resolveNativeBrowserShellMode({
-  allowLegacyReactFallback = false,
   isStandaloneWindow,
   pagePopupWindow = false,
   platform,
-  runtimeUnavailableReason,
-  value,
 }: ResolveNativeBrowserShellModeOptions): NativeBrowserShellModeResolution {
-  const preference = normalizeNativeBrowserShellPreference(value)
-
   if (isStandaloneWindow && !pagePopupWindow) {
-    return { mode: 'react', preference, reason: 'standalone-window' }
+    return { mode: 'react', reason: 'standalone-window' }
   }
   if (platform !== 'darwin') {
-    return { mode: 'react', preference, reason: 'unsupported-platform' }
-  }
-  if (preference === 'react' && allowLegacyReactFallback) {
-    return { mode: 'react', preference, reason: 'forced-react' }
-  }
-  if (runtimeUnavailableReason) {
-    return { mode: 'react', preference, reason: 'runtime-unavailable' }
+    return { mode: 'react', reason: 'unsupported-platform' }
   }
   return {
     mode: 'native',
-    preference,
-    reason: preference === 'native'
-      ? 'forced-native'
-      : preference === 'react'
-        ? 'react-fallback-disabled'
-        : 'default-native',
+    reason: 'default-native',
   }
 }
 
 /**
- * Renderer-window owner of native-shell availability and fallback policy.
- * AppKit bootstrap observes this store directly; React only updates window-mode
- * inputs while the surrounding application shell remains renderer-owned.
+ * Renderer-window owner of native-shell availability and failure state.
+ * AppKit bootstrap observes this store directly; runtime failures stay in
+ * native mode so regular macOS browser windows never mount the legacy React
+ * sidebar.
  */
 export class RendererNativeBrowserShellModeStore {
   private configuration: RendererNativeBrowserShellModeConfiguration = {
     isStandaloneWindow: false,
     platform: 'unknown',
   }
-  private runtimeUnavailableReason: string | null = null
+  private failure: NativeBrowserShellFailure | null = null
+  private recoveryAttempt = 0
   private snapshot: RendererNativeBrowserShellModeSnapshot = {
     ...resolveNativeBrowserShellMode({
       isStandaloneWindow: false,
       platform: 'unknown',
     }),
+    failure: null,
     nativeSplitControlEnabled: false,
+    recoveryAttempt: 0,
     revision: 0,
   }
   private readonly listeners = new Set<() => void>()
@@ -138,10 +106,23 @@ export class RendererNativeBrowserShellModeStore {
     return () => this.listeners.delete(listener)
   }
 
-  readonly reportUnavailable = (reason: string): boolean => {
-    const normalized = reason.trim() || 'Native browser shell unavailable.'
-    if (this.runtimeUnavailableReason === normalized) return false
-    this.runtimeUnavailableReason = normalized
+  readonly reportUnavailable = (
+    reason: string,
+    phase: NativeBrowserShellFailurePhase = 'attach',
+  ): boolean => {
+    const trimmed = reason.trim()
+    const normalized = trimmed
+      ? redactDiagnosticText(trimmed)
+      : 'Native browser shell unavailable.'
+    if (this.failure?.reason === normalized && this.failure?.phase === phase) return false
+    this.failure = { phase, reason: normalized }
+    return this.recompute()
+  }
+
+  readonly retry = (): boolean => {
+    if (!this.failure) return false
+    this.failure = null
+    this.recoveryAttempt += 1
     return this.recompute()
   }
 
@@ -152,26 +133,27 @@ export class RendererNativeBrowserShellModeStore {
 
   private recompute(): boolean {
     const resolution = resolveNativeBrowserShellMode({
-      allowLegacyReactFallback: this.configuration.allowLegacyReactFallback,
       isStandaloneWindow: this.configuration.isStandaloneWindow,
       pagePopupWindow: this.configuration.pagePopupWindow,
       platform: this.configuration.platform,
-      runtimeUnavailableReason: this.runtimeUnavailableReason,
-      value: this.configuration.nativeShellPreference,
     })
     const nativeSplitControlEnabled = resolveNativeSplitControlEnabled(
-      resolution.mode === 'native' && !this.configuration.pagePopupWindow,
+      resolution.mode === 'native' && !this.configuration.pagePopupWindow && this.failure === null,
       this.configuration.nativeSplitControlPreference,
     )
     if (
       this.snapshot.mode === resolution.mode
-      && this.snapshot.preference === resolution.preference
       && this.snapshot.reason === resolution.reason
+      && this.snapshot.failure?.phase === this.failure?.phase
+      && this.snapshot.failure?.reason === this.failure?.reason
       && this.snapshot.nativeSplitControlEnabled === nativeSplitControlEnabled
+      && this.snapshot.recoveryAttempt === this.recoveryAttempt
     ) return false
     this.snapshot = {
       ...resolution,
+      failure: this.failure,
       nativeSplitControlEnabled,
+      recoveryAttempt: this.recoveryAttempt,
       revision: this.snapshot.revision + 1,
     }
     for (const listener of this.listeners) listener()

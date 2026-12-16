@@ -18,7 +18,7 @@ import { radiusContentWebPreferences } from '@renderer/features/tabs/runtime/con
 /** Radius policy surrounds the generic browser session; none of it is a React lifecycle. */
 export function startRadiusWindowBootstrap(
   runtime: NativeWindowSession,
-  configuration: { mainOwned?: boolean; nativeShellPreference?: unknown; nativeSplitControlPreference?: unknown } = {},
+  configuration: { mainOwned?: boolean; nativeSplitControlPreference?: unknown } = {},
 ): () => void {
   let disposed = false
   let handedOff = false
@@ -35,8 +35,12 @@ export function startRadiusWindowBootstrap(
     }
     const profile = rendererProfilesStore.getSnapshot().currentProfile
     const { session } = rendererAuthSessionStore.getSnapshot()
+    const modeSnapshot = rendererNativeBrowserShellModeStore.getSnapshot()
+    if (modeSnapshot.failure) {
+      document.querySelector('[data-window-startup-splash]')?.remove()
+    }
     if (!contextReady || !profile || !(session.authenticated || session.authDisabled)
-      || rendererNativeBrowserShellModeStore.getSnapshot().mode !== 'native') {
+      || modeSnapshot.mode !== 'native' || modeSnapshot.failure !== null) {
       adapter?.dispose()
       adapter = null
       return
@@ -86,11 +90,10 @@ export function startRadiusWindowBootstrap(
   void window.browserShell.getPwaWindowContext().then((context) => {
     if (disposed) return
     rendererNativeBrowserShellModeStore.configure({
-      ...configuration,
+      nativeSplitControlPreference: configuration.nativeSplitControlPreference,
       platform: window.browserShell.platform.os,
       isStandaloneWindow: context.mode !== 'browser',
       pagePopupWindow: context.mode === 'page-popup',
-      allowLegacyReactFallback: window.browserShell.isTestBridgeEnabled,
     })
     contextReady = true
     reconcile()

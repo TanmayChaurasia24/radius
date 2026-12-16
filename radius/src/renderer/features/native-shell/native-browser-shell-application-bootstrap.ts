@@ -80,7 +80,7 @@ export class NativeBrowserShellApplicationBootstrap {
   private readonly reconcile = (): void => {
     const source = this.bridge.getSnapshot()?.source
     const mode = this.mode.getSnapshot()
-    if (!source || mode.mode !== 'native') {
+    if (!source || mode.mode !== 'native' || mode.failure !== null) {
       this.browserShortcuts.stop()
       this.tabShortcuts.stop()
       this.productShortcuts.stop()

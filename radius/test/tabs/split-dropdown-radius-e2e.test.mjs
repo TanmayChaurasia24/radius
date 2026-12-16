@@ -477,10 +477,6 @@ function launchRadius({ electronPath, userDataDir, cdpPort, vitePort }) {
     ELECTRON_EARLY_REGISTER_SCHEMES: '[{"scheme":"radius","privileges":{"standard":true,"secure":true,"supportFetchAPI":true,"corsEnabled":true}}]',
     ELECTRON_OS_CRYPT_APP_NAME: 'Radius Test',
     VITE_DEV_PORT: String(vitePort),
-    // These checks read the React shell's <contentview> elements and sidebar
-    // rows, which the default AppKit shell does not render; the test bridge
-    // lets a launch pick the React shell instead.
-    VITE_RADIUS_NATIVE_SHELL: '0',
     VITE_DISABLE_RENDERER_INSTANT_TAB_PREVIEW: '1',
     VITE_INSPECTOR_CHAT_BASE_URL: 'http://localhost:3090',
     MAIN_VITE_WORKOS_CLIENT_ID: process.env.MAIN_VITE_WORKOS_CLIENT_ID || 'client_test_radius_split_dropdown',
@@ -597,8 +593,9 @@ async function waitForContentViewBindings(hostClient, tabIds, timeoutMs) {
   const startedAt = Date.now()
   let lastBindings = []
   while (Date.now() - startedAt < timeoutMs) {
-    lastBindings = await hostClient.evaluate(`(() => {
-      return Array.from(document.querySelectorAll('contentview')).map((candidate) => {
+    lastBindings = await hostClient.evaluate(`(async () => {
+      const expected = ${JSON.stringify(expectedTabIds)};
+      const contentViews = Array.from(document.querySelectorAll('contentview')).map((candidate) => {
         let webContentsId = null;
         let boundWebContentsId = null;
         try { webContentsId = Number(candidate.getWebContentsId?.() ?? 0); } catch {}
@@ -618,7 +615,28 @@ async function waitForContentViewBindings(hostClient, tabIds, timeoutMs) {
           hasFocusGuest: typeof candidate.focusGuest === 'function',
         };
       });
-    })()`)
+      if (contentViews.length > 0) return contentViews;
+      const results = [];
+      for (const tabId of expected) {
+        const diagnostics = await window.browserShell
+          .getNativeBrowserShellViewportDiagnosticsForTest(tabId);
+        const rect = diagnostics?.hostViewportRectOverride;
+        if (rect && rect.width > 0 && rect.height > 0) {
+          results.push({
+            webContentsId: tabId,
+            boundWebContentsId: tabId,
+            viewportOwner: diagnostics.viewportOwner,
+            rect: {
+              x: Math.round(rect.x),
+              y: Math.round(rect.y),
+              width: Math.round(rect.width),
+              height: Math.round(rect.height),
+            },
+          });
+        }
+      }
+      return results;
+    })()`, { awaitPromise: true })
     const actualIds = new Set(
       lastBindings.flatMap((binding) => [
         Number(binding.webContentsId),
@@ -628,7 +646,7 @@ async function waitForContentViewBindings(hostClient, tabIds, timeoutMs) {
     if (expectedTabIds.every((tabId) => actualIds.has(tabId))) return lastBindings
     await sleep(100)
   }
-  throw new Error(`Timed out waiting for contentview bindings: expected ${expectedTabIds.join(', ')} saw ${JSON.stringify(lastBindings)}`)
+  throw new Error(`Timed out waiting for hosted viewport bindings: expected ${expectedTabIds.join(', ')} saw ${JSON.stringify(lastBindings)}`)
 }
 
 async function collectPageDiagnostics(hostClient, script, pageTimeoutMs = 5_000) {
@@ -683,7 +701,7 @@ async function waitForGuestSelector(hostClient, tabId, selector, timeoutMs) {
 }
 
 function hostContentViewRectScript(tabId) {
-  return `(() => {
+  return `(async () => {
     const tabId = ${JSON.stringify(tabId)};
     const cv = Array.from(document.querySelectorAll('contentview')).find((candidate) => {
       try {
@@ -691,20 +709,23 @@ function hostContentViewRectScript(tabId) {
           || Number(candidate.getBoundWebContentsId?.()) === tabId;
       } catch { return false; }
     });
-    if (!cv) throw new Error('missing contentview for tab ' + tabId);
-    const hostRect = cv.getBoundingClientRect();
+    const rect = cv
+      ? cv.getBoundingClientRect()
+      : (await window.browserShell.getNativeBrowserShellViewportDiagnosticsForTest(tabId))
+          ?.hostViewportRectOverride;
+    if (!rect) throw new Error('missing hosted viewport for tab ' + tabId);
     return {
-      left: Math.round(hostRect.left),
-      top: Math.round(hostRect.top),
-      width: Math.round(hostRect.width),
-      height: Math.round(hostRect.height),
+      left: Math.round(rect.left ?? rect.x),
+      top: Math.round(rect.top ?? rect.y),
+      width: Math.round(rect.width),
+      height: Math.round(rect.height),
     };
   })()`
 }
 
 async function guestPoint(hostClient, tabId, selector) {
   const [hostRect, guestRect] = await Promise.all([
-    hostClient.evaluate(hostContentViewRectScript(tabId)),
+    hostClient.evaluate(hostContentViewRectScript(tabId), { awaitPromise: true }),
     collectGuestDiagnostics(hostClient, tabId, `(() => {
       const node = document.querySelector(${JSON.stringify(selector)});
       if (!node) return null;
@@ -904,7 +925,7 @@ function readLiveGoogleSearchboxState(hostClient, tabId) {
 
 async function selectionInputDragPoints(hostClient, tabId) {
   const [hostRect, guestRect] = await Promise.all([
-    hostClient.evaluate(hostContentViewRectScript(tabId)),
+    hostClient.evaluate(hostContentViewRectScript(tabId), { awaitPromise: true }),
     collectGuestDiagnostics(
       hostClient,
       tabId,
@@ -942,7 +963,7 @@ async function selectionInputDragPoints(hostClient, tabId) {
 
 async function googleSearchboxDragPoints(hostClient, tabId) {
   const [hostRect, guestRect] = await Promise.all([
-    hostClient.evaluate(hostContentViewRectScript(tabId)),
+    hostClient.evaluate(hostContentViewRectScript(tabId), { awaitPromise: true }),
     collectGuestDiagnostics(
       hostClient,
       tabId,
@@ -980,7 +1001,7 @@ async function googleSearchboxDragPoints(hostClient, tabId) {
 
 async function liveGoogleSearchboxDragPoints(hostClient, tabId) {
   const [hostRect, guestRect] = await Promise.all([
-    hostClient.evaluate(hostContentViewRectScript(tabId)),
+    hostClient.evaluate(hostContentViewRectScript(tabId), { awaitPromise: true }),
     collectGuestDiagnostics(
       hostClient,
       tabId,
@@ -1017,7 +1038,7 @@ async function liveGoogleSearchboxDragPoints(hostClient, tabId) {
 
 async function liveGoogleSearchboxClickPoint(hostClient, tabId) {
   const [hostRect, guestRect] = await Promise.all([
-    hostClient.evaluate(hostContentViewRectScript(tabId)),
+    hostClient.evaluate(hostContentViewRectScript(tabId), { awaitPromise: true }),
     collectGuestDiagnostics(
       hostClient,
       tabId,
@@ -2058,13 +2079,28 @@ test('Radius split tab native clicks dispatch trusted controls across panes repe
       })()`,
     )
 
-    const readHostSplitFocus = () => hostClient.evaluate(`(() => ({
-      cells: [...document.querySelectorAll('.browser-split-cell[data-split="true"]')].map((cell) => ({
-        focused: cell.dataset.focused === 'true',
-        webContentsId: cell.querySelector('contentview')?.getBoundWebContentsId?.() ?? null,
-      })),
-      hasResizePreview: Boolean(document.querySelector('.browser-split-resize-preview')),
-    }))()`)
+    const readHostSplitFocus = () => hostClient.evaluate(`(() => {
+      const domCells = [...document.querySelectorAll('.browser-split-cell[data-split="true"]')];
+      if (domCells.length > 0) {
+        return {
+          cells: domCells.map((cell) => ({
+            focused: cell.dataset.focused === 'true',
+            webContentsId: cell.querySelector('contentview')?.getBoundWebContentsId?.() ?? null,
+          })),
+          hasResizePreview: Boolean(document.querySelector('.browser-split-resize-preview')),
+        };
+      }
+      const snapshot = window.webContents?.getCurrentWindowSnapshot?.();
+      const activeSlot = snapshot?.layout?.slots?.find((slot) => slot.id === snapshot.layout.activeSlotId);
+      const leaves = (node) => !node ? [] : node.kind === 'leaf' ? [node] : (node.children || []).flatMap(leaves);
+      return {
+        cells: leaves(activeSlot?.root).map((leaf) => ({
+          focused: leaf.id === snapshot.layout.focusedCellId,
+          webContentsId: leaf.tabId,
+        })),
+        hasResizePreview: false,
+      };
+    })()`)
 
     const assertHostSplitFocus = async (expectedTabId, label) => {
       const focus = await readHostSplitFocus()
