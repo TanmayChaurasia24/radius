@@ -1063,11 +1063,12 @@ function summarizeSidebarDebugGroups(groups: readonly { id: string; pinned?: boo
  * to use.
  */
 interface TabsSidebarProps {
+  sidebarOnRight?: boolean
   collapsed?: boolean
   onEnterFocusMode?: () => void
 }
 
-function TabsSidebarComponent({ onEnterFocusMode }: Omit<TabsSidebarProps, 'collapsed'> = {}) {
+function TabsSidebarComponent({ onEnterFocusMode, sidebarOnRight }: Omit<TabsSidebarProps, 'collapsed'> = {}) {
   const {
     tabs,
     tabGroupSections,
@@ -1202,7 +1203,7 @@ function TabsSidebarComponent({ onEnterFocusMode }: Omit<TabsSidebarProps, 'coll
     setSidebarWidth,
     sidebarMinimumWidth,
     sidebarWidth,
-  } = useSidebarWidth()
+  } = useSidebarWidth(sidebarOnRight)
 
   useLayoutEffect(() => {
     if (!isSidebarDragDebugAlwaysEnabled()) return
@@ -4643,10 +4644,10 @@ function TabsSidebarComponent({ onEnterFocusMode }: Omit<TabsSidebarProps, 'coll
 
 const MemoizedTabsSidebar = memo(TabsSidebarComponent)
 
-export function TabsSidebar({ collapsed = false, onEnterFocusMode }: TabsSidebarProps = {}) {
+export function TabsSidebar({ collapsed = false, onEnterFocusMode, sidebarOnRight }: TabsSidebarProps = {}) {
   return (
     <TabsSidebarVisibilityContext.Provider value={collapsed}>
-      <MemoizedTabsSidebar onEnterFocusMode={onEnterFocusMode} />
+      <MemoizedTabsSidebar sidebarOnRight={sidebarOnRight} onEnterFocusMode={onEnterFocusMode} />
     </TabsSidebarVisibilityContext.Provider>
   )
 }

@@ -11,6 +11,12 @@ import {
   type AgentPermissionSetting,
 } from '@shared/chat/agent-permission-settings'
 import type { PiCodexIntelligenceLevel } from '@shared/pi/codex-runtime-settings'
+import {
+  DEFAULT_LOCALE,
+  isSupportedLocale,
+  resolveRadiusLocale,
+  type SupportedLocale,
+} from '@shared/i18n/locale'
 import type { ChatEnterDuringTurnPreference } from '@shared/settings/contracts'
 import {
   parseChatLastUsedRuntimeMemory,
@@ -45,6 +51,8 @@ export type SettingsPreferencesSnapshot = {
   chatLastUsedRuntime: ChatLastUsedRuntimeMemory
   /** Composer Enter while a turn runs (Advanced → Chat); ⌘Enter does the opposite. */
   enterDuringTurn: ChatEnterDuringTurnPreference
+  /** Active display locale resolved once in main (or via fallback when absent). */
+  resolvedLanguage: SupportedLocale
   revision: number
   hydrated: boolean
 }
@@ -123,6 +131,7 @@ export function settingsPreferencesSnapshotFromPreferences(
     declaredChatDefaults: declaredChatDefaultsFromPreferences(normalized),
     chatLastUsedRuntime: parseChatLastUsedRuntimeMemory(normalized.chatLastUsedRuntime),
     enterDuringTurn: enterDuringTurnFromPreferences(normalized),
+    resolvedLanguage: resolveRendererLanguage(normalized),
     revision: (previous?.revision ?? 0) + 1,
     hydrated: true,
   }
@@ -150,26 +159,42 @@ const INITIAL_SETTINGS_PREFERENCES_SNAPSHOT: SettingsPreferencesSnapshot = {
   declaredChatDefaults: null,
   chatLastUsedRuntime: parseChatLastUsedRuntimeMemory(null),
   enterDuringTurn: 'steer',
+  resolvedLanguage: DEFAULT_LOCALE,
   revision: 0,
   hydrated: false,
 }
 
 type BrowserShellSettingsApi = Pick<
   Window['browserShell'],
-  'getSettingsPreferences' | 'getSettingsPreferencesSync' | 'onSettingsPreferencesUpdated'
+  'getSettingsPreferences' | 'onSettingsPreferencesUpdated'
 >
 
+/**
+ * The live store only needs the async read and the update subscription. The
+ * extension-hosted internal pages (browser-shell-shim) expose exactly those
+ * and no synchronous read, so requiring `getSettingsPreferencesSync` here
+ * would leave those pages unhydrated and their renderer language stuck at
+ * English. The sync read is an optional boot seed handled separately below.
+ */
 function getBrowserShellSettingsApi(): BrowserShellSettingsApi | null {
   if (typeof window === 'undefined') return null
   const api = window.browserShell
   if (
-    typeof api?.getSettingsPreferencesSync !== 'function' ||
     typeof api?.getSettingsPreferences !== 'function' ||
     typeof api.onSettingsPreferencesUpdated !== 'function'
   ) {
     return null
   }
   return api
+}
+
+export function resolveRendererLanguage(preferences: Record<string, unknown>): SupportedLocale {
+  if (isSupportedLocale(preferences.resolvedLanguage)) {
+    return preferences.resolvedLanguage
+  }
+  const language = typeof preferences.language === 'string' ? preferences.language : undefined
+  const systemLocale = typeof navigator !== 'undefined' ? navigator.language : undefined
+  return resolveRadiusLocale(language, systemLocale)
 }
 
 /**

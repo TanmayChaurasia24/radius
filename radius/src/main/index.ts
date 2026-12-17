@@ -852,7 +852,6 @@ import {
   CHAT_QUESTION_RESOLVE_CHANNEL,
   CHAT_PICK_FILES_CHANNEL,
   CHAT_PICK_PROJECT_DIRECTORY_CHANNEL,
-  CHAT_PREWARM_CHANNEL,
   CHAT_BLOB_GET_CHANNEL,
   CHAT_TURN_CANCEL_CHANNEL,
   CHAT_CONVERSATION_CANCEL_CHANNEL,
@@ -899,8 +898,6 @@ import {
   type BrowserShellSaveTextFileResponse,
   type BrowserShellPickProjectDirectoryResponse,
   type BrowserShellPickFilesResponse,
-  type BrowserShellChatPrewarmRequest,
-  type BrowserShellChatPrewarmResponse,
   type BrowserShellChatTurnCancelRequest,
   type BrowserShellChatTurnContinueRequest,
   type BrowserShellChatTurnContinueResponse,
@@ -941,7 +938,7 @@ import { registerChatVisualizationHandlers } from '@main/lib/chat/chat-visualiza
 import { registerChatInspectorHandlers } from '@main/lib/chat/chat-inspector-ipc'
 import { claudeSessionRuntime, closeAllClaudeCodeSessions } from '@main/lib/claude-code/session-runtime'
 import { createBrowserShellFilePreviewUrl } from '@main/lib/files/file-preview-stream'
-import { prewarmPi, resetIdlePiSessions, hasActivePiRuns, stopPiPrewarming } from '@main/lib/pi/pi-runtime-lifecycle'
+import { resetIdlePiSessions, hasActivePiRuns } from '@main/lib/pi/pi-runtime-lifecycle'
 import { registerDisplayMediaForAllProfiles } from '@main/features/profiles/session/display-media'
 import { registerWebAuthnAccountSelectionForAllProfiles } from '@main/features/profiles/session/webauthn-accounts'
 import { registerDevToolsHandlers } from '@main/features/devtools/devtools'
@@ -1041,6 +1038,8 @@ import { NativeAgentTabsService } from '@main/features/browser-harness/agent-tab
 import { agentTabsController } from '@main/features/browser-harness/agent-tabs/agent-tabs-controller'
 import { nativeAgentTabOwnership, registerNativeAgentTabsWindow } from '@main/features/browser-harness/agent-tabs/native-agent-tabs-registry'
 import { registerNativePopupWindowRouting } from '@main/browser-runtime/native-popup-routing'
+import { siteSearchStore } from './features/navigation/site-search-store'
+import { watchSearchSite } from './features/navigation/site-search-discovery'
 import { registerNativePictureInPictureRouting } from '@main/browser-runtime/native-picture-in-picture-routing'
 import { onWindowClosed } from '@main/browser-runtime/window-lifetime'
 import { resolvePinnedTabCloseShortcutTarget } from '@shared/tabs/pinned-tab-close-shortcut'
@@ -1130,6 +1129,8 @@ import {
 } from '@main/features/appearance/appearance-controller'
 import { watchRadiusSettingsToml } from '@main/features/settings/radius-settings-toml'
 import { getRadiusConfig, openRadiusConfigInTab } from '@main/features/settings/radius-config'
+import { getPreferredSystemLocale } from '@main/lib/system-locale'
+import { getRadiusLocale, initRadiusI18n, syncRadiusLanguage } from '@shared/i18n'
 import { applyConfiguredContentBlocking, setConfiguredContentBlocking } from '@main/features/settings/content-blocking-config'
 import {
   BROWSER_KEYBINDINGS_GET_SNAPSHOT_CHANNEL,
@@ -1895,7 +1896,7 @@ function beginAppWindowCloseTransaction(): () => void {
 }
 const appQuitLifecycle = new AppQuitLifecycle({
   confirm: async () => {
-    if (updateRestartWindowCloseGuarded || quitConfirmationSkipped() || !getNativeSettingsPreferences().warnBeforeQuitting) {
+    if (updateRestartWindowCloseGuarded || keychainRecoveryRestartRequested || quitConfirmationSkipped() || !getNativeSettingsPreferences().warnBeforeQuitting) {
       quitDiagnostics.record('confirmation', { skipped: true, accepted: true })
       return true
     }
@@ -1944,6 +1945,13 @@ const appQuitLifecycle = new AppQuitLifecycle({
   },
 })
 let updateRestartWindowCloseGuarded = false
+// The user pressed "Restart Radius" on the sign-in screen because the saved
+// sign-in could not be read. They already chose to restart, so the quit
+// warning would only ask the same question again. It stays set until the
+// process exits: a quit from the gated window is cancelled once while its
+// surface is still starting and then requested again, and that second
+// request must not stop on the warning with no window left to show it in.
+let keychainRecoveryRestartRequested = false
 const updateRestartExitGuard = new UpdateRestartExitGuard({
   readProof: createShipItProofReader({
     targetBundlePath: dirname(dirname(dirname(process.execPath))),
@@ -2831,15 +2839,30 @@ function refreshNewtabOverrideSessionRefreshListeners(): void {
   })
 }
 
-let sidebarPreferences: Pick<NativeSettingsPreferences, 'spaceSwipeHaptics' | 'stackSplitTabFavicons'> | undefined
+function syncMainRadiusLanguage(): boolean {
+  const previousLocale = getRadiusLocale()
+  const nextLocale = syncRadiusLanguage(
+    getNativeSettingsPreferences().language,
+    getPreferredSystemLocale(),
+  )
+  return nextLocale !== previousLocale
+}
+
+let sidebarPreferences: Pick<NativeSettingsPreferences, 'spaceSwipeHaptics' | 'stackSplitTabFavicons' | 'sidebarOnRight'> | undefined
 function nativeSidebarPreferences() {
   return sidebarPreferences ??= getNativeSettingsPreferences()
 }
 
 function handleSettingsPreferenceSideEffects(updates: Partial<NativeSettingsPreferences>): void {
   applyGeneralRuntimeSettings(updates)
+  if ('language' in updates) {
+    if (syncMainRadiusLanguage()) {
+      refreshApplicationMenu()
+    }
+    refreshSettingsWindow()
+  }
   if ('appIcon' in updates) applySelectedAppIcon()
-  if ('spaceSwipeHaptics' in updates || 'stackSplitTabFavicons' in updates) {
+  if ('sidebarOnRight' in updates || 'spaceSwipeHaptics' in updates || 'stackSplitTabFavicons' in updates) {
     sidebarPreferences = undefined
     publishNativeProfileSpaces()
   }
@@ -5150,6 +5173,22 @@ function startBrowserWindowRuntime(createdWindow: BrowserWindow, profileId: stri
           const profile = currentProfile()
           return { key: JSON.stringify([profile.id, profile.partition, profile.offTheRecord]), authorized: runtime.captureAuthorization() }
         }, value => runtime.session.getSnapshot().model.states.find(tab => tab.url === value)?.favicons?.[0])
+        let observedSiteTabs = new Set<number>()
+        const observeSites = () => {
+          if (createdWindow.isDestroyed() || !runtime.isAuthorized() || currentProfile().offTheRecord) return
+          const ids = runtime.session.getSnapshot().model.ids
+          const next = new Set<number>()
+          for (const id of ids) {
+            if (observedSiteTabs.has(id)) { next.add(id); continue }
+            const page = nativeWindow.getBrowserTab(id)?.webContents as WebContents | undefined
+            if (!page || page.isDestroyed()) continue
+            watchSearchSite(page)
+            next.add(id)
+          }
+          observedSiteTabs = next
+        }
+        observeSites()
+        const stopObservingSites = runtime.session.subscribe(observeSites)
         const presenter = mainOmnibarPresenter(createdWindow)
         const service = createWindowOmnibox({
           ...presenter,
@@ -5161,6 +5200,11 @@ function startBrowserWindowRuntime(createdWindow: BrowserWindow, profileId: stri
           },
           read: () => runtime.session.getSnapshot().model,
           readForCommand: () => (nativeWindow as import('./browser-runtime/electron-window-driver').NativeSessionWindow).getBrowserTabModelSnapshot(),
+          siteIconDirectory: resolveBrowserShellAssetPath('settings/search-sites'),
+          siteSearch: () => {
+            const profile = currentProfile()
+            return siteSearchStore(profile.offTheRecord ? null : session.fromPartition(profile.partition).storagePath)
+          },
           profile: currentProfile, authorize: () => runtime.captureAuthorization(),
           observe: changed => runtime.session.subscribe(changed),
           execute: command => runtime.session.execute(command),
@@ -5213,7 +5257,7 @@ function startBrowserWindowRuntime(createdWindow: BrowserWindow, profileId: stri
           if (command === 'perform-action') return service.performAction(argument)
           return service.execute(command, argument)
         },
-          dispose: () => { service.dispose(); find.dispose(); if (emptySource && !emptySource.isDestroyed()) emptySource.close() } }
+          dispose: () => { stopObservingSites(); service.dispose(); find.dispose(); if (emptySource && !emptySource.isDestroyed()) emptySource.close() } }
       } },
       { descriptor: { id: 'tabs', title: 'Tabs', commands: [{ id: 'clear', title: 'Clear unpinned tabs' }] },
         load: async () => {
@@ -5223,6 +5267,7 @@ function startBrowserWindowRuntime(createdWindow: BrowserWindow, profileId: stri
       { descriptor: { id: 'splits', title: 'Split panes', commands: [
         { id: 'show', title: 'Split with tab' }, { id: 'split', title: 'Split existing tabs' }, { id: 'drop', title: 'Drop split pane' },
         { id: 'open', title: 'New split pane' }, { id: 'open-url', title: 'Open URL in split' }, { id: 'move', title: 'Move split pane' },
+        { id: 'focus-adjacent', title: 'Focus adjacent split pane' },
         { id: 'open-picker', title: 'Choose new split pane' },
         { id: 'separate', title: 'Separate split pane' },
       ] }, load: async () => {
@@ -8234,6 +8279,10 @@ app.whenReady().then(async () => {
   // Hand edits to ~/.radius/config.toml propagate to
   // open surfaces through the same settings-preferences broadcast.
   let previousConfigPreferences = getNativeSettingsPreferences()
+  initRadiusI18n({
+    preference: previousConfigPreferences.language,
+    systemLocale: getPreferredSystemLocale(),
+  })
   watchRadiusSettingsToml(() => {
     const next = getNativeSettingsPreferences()
     const changed = Object.fromEntries(Object.entries(next).filter(([key, value]) =>
@@ -8544,6 +8593,11 @@ app.whenReady().then(async () => {
   registerDefaultBrowserHandlers()
   registerWorkOSAuthIpcHandlers({
     openAuthWindow: openWorkOSAuthPagePopup,
+    restartApp: () => {
+      keychainRecoveryRestartRequested = true
+      app.relaunch()
+      app.quit()
+    },
     onChanged: () => {
       browserSync.accountChanged()
       amikaAccountChanged()
@@ -8719,9 +8773,6 @@ app.whenReady().then(async () => {
   registerRecentlyClosedTabHandlers(
     (windowId) => profileWindowManager.getWindowProfileId(windowId),
     {
-      onChanged: () => {
-        refreshApplicationMenu()
-      },
       shouldPersistProfile: profileIdShouldPersistBrowserState,
       restoreWindow: async (window, id) => {
         const runtime = browserWindowRuntimes.get(window.id)
@@ -8866,6 +8917,7 @@ app.whenReady().then(async () => {
     selectSpace: async (source, spaceId) => { await selectBrowserSpace(source, spaceId) },
     createSpace: async (source, input, draftId, signal) => { await createBrowserSpace(source, input, draftId, signal) },
     spaceSwipeHaptics: () => nativeSidebarPreferences().spaceSwipeHaptics,
+    sidebarOnRight: () => nativeSidebarPreferences().sidebarOnRight,
     stackSplitTabFavicons: () => nativeSidebarPreferences().stackSplitTabFavicons,
     spacesForSender: sender => {
       const window = BrowserWindow.fromWebContents(sender)
@@ -9373,20 +9425,6 @@ app.whenReady().then(async () => {
     },
   )
   ipcMain.handle(
-    CHAT_PREWARM_CHANNEL,
-    async (_event, request: BrowserShellChatPrewarmRequest): Promise<BrowserShellChatPrewarmResponse> => {
-      try {
-        return await prewarmPi(request)
-      } catch (err) {
-        return {
-          success: false,
-          alreadyWarmed: false,
-          error: err instanceof Error ? err.message : String(err),
-        }
-      }
-    },
-  )
-  ipcMain.handle(
     CHAT_PERMISSION_REPLY_CHANNEL,
     async (_event, payload: BrowserShellPermissionReplyPayload): Promise<BrowserShellPermissionReplyResponse> => {
       const { replyToSubagentPermission } = await import('./lib/chat/subagent-store.ts')
@@ -9744,7 +9782,6 @@ async function runAppQuitCleanup(): Promise<void> {
   // callback was bypassed; finish is a no-op once a run is settled.
   nativeNuxAnalytics.finish(false)
   quitDiagnostics.setPhase('cleaning')
-  stopPiPrewarming()
   recentChatMenu.stop()
   quitDiagnostics.step('browser-sync', () => browserSync.stop())
   await quitDiagnostics.step('terminals', () => stopLoadedTerminalRuntime())

@@ -1,14 +1,24 @@
 import type { BrowserShellUpdateState } from './contracts'
+import type { RadiusPlainTranslationKey } from '../i18n'
 import type { NativeSettingsInfoRowSnapshot, NativeSettingsSnapshot } from '../settings/contracts'
 
 export type NativeUpdateAction = 'check-for-updates' | 'download-update' | 'install-update'
 
-export type NativeUpdatePresentation = {
+export type NativeUpdateButtonTranslation =
+  | {
+      buttonLabelKey: RadiusPlainTranslationKey
+      buttonLabelParams?: undefined
+    }
+  | {
+      buttonLabelKey: 'appMenu.updates.downloadingUpdateProgress'
+      buttonLabelParams: { progress: number }
+    }
+
+export type NativeUpdatePresentation = NativeUpdateButtonTranslation & {
   action: NativeUpdateAction
   buttonLabel: string
   enabled: boolean
   detail: string
-  statusAccessory: 'none' | 'loading' | 'success'
 }
 
 export type NativeSidebarUpdatePresentation = {
@@ -40,21 +50,40 @@ export function getNativeUpdatePresentation(state: BrowserShellUpdateState): Nat
   const base: NativeUpdatePresentation = {
     action: 'check-for-updates',
     buttonLabel: 'Check for Updates…',
+    buttonLabelKey: 'appMenu.updates.checkForUpdates',
     enabled: state.updateChecksEnabled,
     detail: '',
-    statusAccessory: 'none',
   }
   if (!state.updateChecksEnabled) {
     return { ...base, detail: 'Updates are unavailable in this build.' }
   }
   if (state.status === 'checking' || state.status === 'downloading' || state.status === 'installing') {
-    const progress = typeof state.progress === 'number' && Number.isFinite(state.progress)
-      ? ` ${Math.round(Math.max(0, Math.min(100, state.progress)))}%`
-      : ''
+    const hasProgress = typeof state.progress === 'number' && Number.isFinite(state.progress)
+    const progressValue = hasProgress
+      ? Math.round(Math.max(0, Math.min(100, state.progress as number)))
+      : undefined
     const label = state.status === 'checking'
       ? 'Checking for Updates…'
-      : state.status === 'downloading' ? `Downloading Update${progress}…` : 'Installing Update…'
-    return { ...base, buttonLabel: label, enabled: false, detail: state.message ?? label, statusAccessory: 'loading' }
+      : state.status === 'downloading'
+        ? `Downloading Update${progressValue !== undefined ? ` ${progressValue}%` : ''}…`
+        : 'Installing Update…'
+    const translation: NativeUpdateButtonTranslation = state.status === 'checking'
+      ? { buttonLabelKey: 'appMenu.updates.checkingForUpdates' }
+      : state.status === 'downloading'
+        ? (progressValue !== undefined
+            ? {
+                buttonLabelKey: 'appMenu.updates.downloadingUpdateProgress',
+                buttonLabelParams: { progress: progressValue },
+              }
+            : { buttonLabelKey: 'appMenu.updates.downloadingUpdate' })
+        : { buttonLabelKey: 'appMenu.updates.installingUpdate' }
+    return {
+      ...base,
+      buttonLabel: label,
+      ...translation,
+      enabled: false,
+      detail: state.message ?? label,
+    }
   }
   // Never offer an artifact from a previously selected channel.
   if (state.channel !== state.requestedChannel) return base
@@ -63,6 +92,7 @@ export function getNativeUpdatePresentation(state: BrowserShellUpdateState): Nat
       ...base,
       action: 'install-update',
       buttonLabel: 'Restart to Update',
+      buttonLabelKey: 'appMenu.updates.restartToUpdate',
       // A cancelled restart keeps canInstall=true. Do not replace the reason
       // supplied by the updater with generic download-ready copy.
       detail: (state.status === 'error' && state.error?.trim()) || state.message?.trim()
@@ -74,6 +104,9 @@ export function getNativeUpdatePresentation(state: BrowserShellUpdateState): Nat
       ...base,
       action: 'download-update',
       buttonLabel: state.status === 'error' ? 'Retry Update and Restart' : 'Update and Restart',
+      buttonLabelKey: state.status === 'error'
+        ? 'appMenu.updates.retryUpdateAndRestart'
+        : 'appMenu.updates.updateAndRestart',
       detail: state.status === 'error'
         ? state.error || state.message || 'The update failed. Try again.'
         : state.forceReason || (state.version ? `Version ${state.version} is available.` : 'A new version is available.'),
@@ -83,7 +116,7 @@ export function getNativeUpdatePresentation(state: BrowserShellUpdateState): Nat
     return { ...base, detail: state.error || state.message || 'Unable to check for updates. Try again.' }
   }
   if (state.status === 'no-update') {
-    return { ...base, detail: `Radius ${state.currentVersion} is up to date.`, statusAccessory: 'success' }
+    return { ...base, detail: `Radius ${state.currentVersion} is up to date.` }
   }
   return { ...base, detail: state.message ?? '' }
 }
@@ -97,7 +130,7 @@ export function generalSettingsUpdateRow(state: BrowserShellUpdateState): Native
   return { id: 'general-update', label: `Radius ${state.currentVersion}`, leadingIcon: 'app-icon',
     description: `${detail}${recency}${state.updateChecksEnabled && !state.canDownload && !state.canInstall ? ' Checks every hour.' : ''}`.trim(),
     buttonLabel: view.action === 'check-for-updates' && view.enabled ? 'Check Now' : view.buttonLabel,
-    buttonEnabled: view.enabled, statusAccessory: view.statusAccessory,
+    buttonEnabled: view.enabled,
     actionPayload: { type: view.action },
   }
 }

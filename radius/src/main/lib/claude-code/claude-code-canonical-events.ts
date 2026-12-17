@@ -4,6 +4,7 @@ import {
   type ToolKind,
   type ToolMetadata,
 } from '@inspector/chat-core'
+import { unwrapModuleNamespace } from '../module-interop.ts'
 // Namespace import + unwrap (mirrors pi-event-normalizer): chat-core value
 // imports only link reliably via subpath + CJS default-interop unwrapping
 // under the node:test tsx loader.
@@ -21,11 +22,6 @@ import { CLAUDE_CODE_SWITCH_WORKSPACE_TOOL, CLAUDE_CODE_WORKSPACE_MCP_SERVER } f
 
 type CanonicalRadiusEventsModule = typeof import('@inspector/chat-core/agent/canonical-radius-events')
 type BrowserHarnessModule = typeof import('@inspector/chat-core/agent/browser-harness')
-
-function unwrapModuleNamespace<T extends object>(module: T): T {
-  const defaultExport = Reflect.get(module, 'default')
-  return defaultExport && typeof defaultExport === 'object' ? defaultExport as T : module
-}
 
 const { filePatchesFromToolCompletion } =
   unwrapModuleNamespace(canonicalRadiusEventsModule) as CanonicalRadiusEventsModule
@@ -324,8 +320,8 @@ function isHiddenInternalTool(toolName: string): boolean {
 /** 27346 → "27.3K", 1452 → "1.5K", 980 → "980"; undefined/invalid → undefined. */
 function tokenCountLabel(value: number | undefined): string | undefined {
   if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) return undefined
-  if (value >= 1_000_000) return `${(value / 1_000_000).toFixed(1).replace(/\.0$/, '')}M`
-  if (value >= 1_000) return `${(value / 1_000).toFixed(1).replace(/\.0$/, '')}K`
+  if (value >= 1_000 && Number((value / 1_000).toFixed(1)) < 1_000) return `${(value / 1_000).toFixed(1).replace(/\.0$/, '')}K`
+  if (value >= 1_000) return `${(value / 1_000_000).toFixed(1).replace(/\.0$/, '')}M`
   return String(Math.round(value))
 }
 
