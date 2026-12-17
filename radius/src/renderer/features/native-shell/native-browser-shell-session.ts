@@ -57,7 +57,7 @@ export function getRendererNativeBrowserShellId(): string {
 
 export interface NativeBrowserShellTransport {
   acknowledgeCommand: (result: NativeBrowserShellCommandResult) => Promise<boolean>
-  hide: (shellId: string) => Promise<boolean>
+  hide: (shellId: string, options?: { reset?: boolean }) => Promise<boolean>
   onIntent: (listener: (intent: NativeBrowserShellIntent) => void) => () => void
   show: (state: NativeBrowserShellState) => Promise<boolean>
   update: (state: NativeBrowserShellState) => Promise<boolean>
@@ -195,7 +195,9 @@ export class NativeBrowserShellSession {
     this.unsubscribeIntent = null
     this.options.onWillHide?.()
     this.shown = false
-    void this.transport.hide(this.options.shellId)
+    void (this.unavailable
+      ? this.transport.hide(this.options.shellId, { reset: true })
+      : this.transport.hide(this.options.shellId))
   }
 
   private currentState(): NativeBrowserShellState {
@@ -468,7 +470,7 @@ export function createWindowNativeBrowserShellTransport(): NativeBrowserShellTra
     acknowledgeCommand: (result) => (
       window.browserShell.acknowledgeNativeBrowserShellCommand(result)
     ),
-    hide: (shellId) => window.browserShell.hideNativeBrowserShell(shellId),
+    hide: (shellId, options) => window.browserShell.hideNativeBrowserShell(shellId, options),
     onIntent: (listener) => window.browserShell.onNativeBrowserShellIntent(listener),
     show: (state) => window.browserShell.showNativeBrowserShell(state),
     update: (state) => window.browserShell.updateNativeBrowserShell(state),

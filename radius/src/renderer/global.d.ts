@@ -2564,7 +2564,10 @@ declare global {
       showNativeBrowserShell: (state: NativeBrowserShellState) => Promise<boolean>
       updateNativeBrowserShell: (state: NativeBrowserShellState) => Promise<boolean>
       acknowledgeNativeBrowserShellCommand: (result: NativeBrowserShellCommandResult) => Promise<boolean>
-      hideNativeBrowserShell: (shellId: string) => Promise<boolean>
+      hideNativeBrowserShell: (
+        shellId: string,
+        options?: { reset?: boolean },
+      ) => Promise<boolean>
       getNativeBrowserShellViewportDiagnosticsForTest: (
         webContentsId: number,
       ) => Promise<NativeBrowserShellViewportDiagnostics | null>

@@ -2325,8 +2325,8 @@ export const browserShell = {
   acknowledgeNativeBrowserShellCommand: (result: NativeBrowserShellCommandResult) => {
     return ipcRenderer.invoke(NATIVE_BROWSER_SHELL_COMMAND_RESULT_CHANNEL, result) as Promise<boolean>
   },
-  hideNativeBrowserShell: (shellId: string) => {
-    return ipcRenderer.invoke(NATIVE_BROWSER_SHELL_HIDE_CHANNEL, shellId) as Promise<boolean>
+  hideNativeBrowserShell: (shellId: string, options?: { reset?: boolean }) => {
+    return ipcRenderer.invoke(NATIVE_BROWSER_SHELL_HIDE_CHANNEL, shellId, options) as Promise<boolean>
   },
   getNativeBrowserShellViewportDiagnosticsForTest: (webContentsId: number) => {
     return ipcRenderer.invoke(

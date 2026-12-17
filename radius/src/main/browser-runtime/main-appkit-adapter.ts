@@ -24,6 +24,7 @@ export interface AppKitPort {
 export class MainAppKitAdapter {
   private off: (() => void) | null = null
   private shown = false
+  private suspended = false
   private revision = 0
   private publishedContent: NativeBrowserShellState | undefined
   private readonly projection = new AppKitProjectionCache()
@@ -41,14 +42,17 @@ export class MainAppKitAdapter {
 
   start(): void {
     if (this.off) return
+    this.suspended = false
     this.off = this.session.subscribe(() => { this.publish() })
     if (!this.shown) { this.off(); this.off = null; throw Error('Main-owned native shell failed to attach') }
   }
 
-  present = (state: NativeBrowserShellState): boolean => {
+  present = (state: NativeBrowserShellState, recover = false): boolean => {
     if (!this.off) return false
+    if (this.suspended && !recover) return false
     if (this.supplemental?.shellId === state.shellId && state.revision < this.supplemental.revision) return false
-    if (this.supplemental?.shellId !== state.shellId) this.detach()
+    if (this.supplemental && this.supplemental.shellId !== state.shellId) this.detach()
+    this.suspended = false
     // The renderer owns the incoming envelope. Own an immutable copy before
     // retaining row identities across later native selection observations.
     // Its next full envelope usually repeats the same background-row extras;
@@ -71,7 +75,32 @@ export class MainAppKitAdapter {
     this.supplemental = null
     for (const intent of this.pending.values()) this.reply(intent, 'rejected', 'The UI capability disconnected.')
     this.pending.clear()
-    return !this.off || this.publish()
+    return !this.off || this.suspended || this.publish()
+  }
+
+  /** Hide and reset native chrome after a shell failure so a retry re-attaches via show(). */
+  reset = (shellId?: string): boolean => {
+    if (
+      shellId !== undefined &&
+      shellId.length > 0 &&
+      this.supplemental !== null &&
+      shellId !== this.supplemental.shellId &&
+      shellId !== this.state?.shellId
+    ) {
+      return false
+    }
+    this.suspended = true
+    this.supplemental = null
+    for (const intent of this.pending.values()) this.reply(intent, 'rejected', 'The native browser shell is unavailable.')
+    this.pending.clear()
+    const hidden = this.shown && this.state ? this.port.hide(this.state.shellId) : true
+    this.shown = false
+    this.state = null
+    this.publishedContent = undefined
+    this.splitResize.reset()
+    this.moveFences.clear()
+    this.projection.clear()
+    return hidden
   }
 
   acknowledge = (result: NativeBrowserShellCommandResult): boolean => {
@@ -84,6 +113,7 @@ export class MainAppKitAdapter {
 
   dispose(): void {
     this.off?.(); this.off = null
+    this.suspended = false
     this.detach()
     if (this.shown && this.state) this.port.hide(this.state.shellId)
     this.shown = false
@@ -99,9 +129,10 @@ export class MainAppKitAdapter {
     return this.state?.tabs ?? []
   }
 
-  refresh(force = false): void { if (this.off) this.publish(force) }
+  refresh(force = false): void { if (this.off && !this.suspended) this.publish(force) }
 
   private publish(force = false): boolean {
+    if (this.suspended) return false
     const model = this.session.getSnapshot().model
     const next = projectAppKitWindow(model, this.presentation(), this.revision + 1, this.supplemental, this.projection)
     Object.assign(next, this.sidebar)

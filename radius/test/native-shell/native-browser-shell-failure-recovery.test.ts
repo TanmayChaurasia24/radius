@@ -37,7 +37,7 @@ registerHooks({
     if (specifier === './App' && parentURL.endsWith('/renderer-root.tsx')) {
       return {
         shortCircuit: true,
-        url: 'data:text/javascript,const React = globalThis.__radiusTestReact; export default function CompatibilityStub() { globalThis.__radiusTestCompatibilityImported(); React.useEffect(() => { globalThis.__radiusTestCompatibilityMounted(); }, []); return React.createElement("div", { className: "tabs-sidebar", "data-native-sidebar-mode": "react" }); }',
+        url: 'data:text/javascript,const React = globalThis.__radiusTestReact; globalThis.__radiusTestCompatibilityImported(); export default function CompatibilityStub() { React.useEffect(() => { globalThis.__radiusTestCompatibilityMounted(); }, []); return React.createElement("div", { className: "tabs-sidebar", "data-native-sidebar-mode": "react" }); }',
       }
     }
     if (specifier === '@renderer/features/tabs/hooks/use-browser-tab-runtime') {
@@ -153,14 +153,16 @@ function makeState(revision = 1): NativeBrowserShellState {
 
 class ControllableTransport implements NativeBrowserShellTransport {
   readonly hiddenShellIds: string[] = []
+  readonly hideCalls: Array<{ shellId: string; reset: boolean }> = []
   readonly shownStates: NativeBrowserShellState[] = []
   readonly updatedStates: NativeBrowserShellState[] = []
   showHandler: (state: NativeBrowserShellState) => Promise<boolean> = async () => true
   updateHandler: (state: NativeBrowserShellState) => Promise<boolean> = async () => true
 
   acknowledgeCommand = async (): Promise<boolean> => true
-  hide = async (shellId: string): Promise<boolean> => {
+  hide = async (shellId: string, options?: { reset?: boolean }): Promise<boolean> => {
     this.hiddenShellIds.push(shellId)
+    this.hideCalls.push({ shellId, reset: options?.reset === true })
     return true
   }
   onIntent = (): (() => void) => () => { }
@@ -308,6 +310,7 @@ test('native attachment (show) failure keeps macOS in native mode, explains fail
     })
     assert.equal(h.appStops(), stopsBeforeFailure + 1)
     assert.deepEqual(h.transport.hiddenShellIds, ['native-failure-test'])
+    assert.deepEqual(h.transport.hideCalls, [{ shellId: 'native-failure-test', reset: true }])
     assert.deepEqual(h.trafficLightVisibility, [true])
     assert.equal(document.querySelector('[data-window-startup-splash]'), null)
     assert.equal(compatibilityAppImportCount, 0)
@@ -401,6 +404,7 @@ test('later state update (update) failure keeps macOS in native mode, hides stal
     })
     assert.equal(h.appStops(), stopsBeforeUpdateFailure + 1)
     assert.deepEqual(h.transport.hiddenShellIds, ['native-failure-test'])
+    assert.deepEqual(h.transport.hideCalls, [{ shellId: 'native-failure-test', reset: true }])
     assert.deepEqual(h.trafficLightVisibility, [true])
     assert.equal(document.querySelector('[data-window-startup-splash]'), null)
     assert.equal(compatibilityAppImportCount, 0)

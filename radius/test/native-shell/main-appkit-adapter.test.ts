@@ -858,3 +858,28 @@ test('main window style cannot be replaced by stale UI presentation', () => {
   assert.equal(sanitizeNativeBrowserShellState({ ...compact, pagePopup: 'true' } as unknown as NativeBrowserShellState).pagePopup, false)
   assert.equal(projectAppKitWindow(model, presentation, 3, { ...stale, pagePopup: true }).pagePopup, false)
 })
+
+test('failure reset hides broken shell, suppresses background refreshes, and re-attaches via show()', () => {
+  const f = setup()
+  const initialShows = f.shows()
+  const initialHides = f.hides()
+  assert.equal(f.adapter.present({ ...f.states[0], shellId: 'renderer', revision: 10 }, false), true)
+  assert.equal(f.shows(), initialShows)
+
+  // Ordinary detach keeps the main-owned shell attached; failure reset hides and suspends it.
+  assert.equal(f.adapter.reset('other-shell'), false)
+  assert.equal(f.hides(), initialHides)
+  assert.equal(f.adapter.reset('renderer'), true)
+  assert.equal(f.hides(), initialHides + 1)
+
+  const stateCountAfterReset = f.states.length
+  f.change({ activeTabId: 22 })
+  f.adapter.refresh(true)
+  assert.equal(f.adapter.present({ ...f.states[0], shellId: 'renderer', revision: 11 }, false), false)
+  assert.equal(f.states.length, stateCountAfterReset)
+
+  // Only a fresh show() recovery call clears suspension and re-attaches via port.show().
+  assert.equal(f.adapter.present({ ...f.states[0], shellId: 'renderer', revision: 12 }, true), true)
+  assert.equal(f.shows(), initialShows + 1)
+  f.adapter.dispose(); f.session.dispose()
+})

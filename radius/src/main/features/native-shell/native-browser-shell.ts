@@ -118,8 +118,9 @@ export function requestNativeBrowserShellSelectionFocus(window: BrowserWindow,
 
 /** Trusted in-process adapter. A document may enrich presentation, never own it. */
 export interface MainNativeShellAdapter {
-  present(state: NativeBrowserShellState): boolean
+  present(state: NativeBrowserShellState, recover?: boolean): boolean
   detach(shellId?: string): boolean
+  reset?(shellId?: string): boolean
   acknowledge(result: NativeBrowserShellCommandResult): boolean
 }
 export interface MainNativeShellPort {
@@ -1021,7 +1022,7 @@ export function registerNativeBrowserShellHandlers(options: {
   ipcMain.handle(NATIVE_BROWSER_SHELL_SHOW_CHANNEL, (event, rawState: NativeBrowserShellState): boolean => {
     try {
       const adapter = options.windowAdapterForSender?.(event.sender)
-      if (adapter) return adapter.present(sanitizeNativeBrowserShellState(rawState))
+      if (adapter) return adapter.present(sanitizeNativeBrowserShellState(rawState), true)
       return attachNativeBrowserShell(event, rawState)
     } catch (error) {
       shellReadiness.markRefused(event.sender, 'threw')
@@ -1056,7 +1057,7 @@ export function registerNativeBrowserShellHandlers(options: {
   }
   ipcMain.handle(NATIVE_BROWSER_SHELL_UPDATE_CHANNEL, (event, rawState: NativeBrowserShellState) => {
     const adapter = options.windowAdapterForSender?.(event.sender)
-    return adapter ? adapter.present(sanitizeNativeBrowserShellState(rawState)) : updateNativeBrowserShell(event, rawState)
+    return adapter ? adapter.present(sanitizeNativeBrowserShellState(rawState), false) : updateNativeBrowserShell(event, rawState)
   })
 
   mainShellPort = {
@@ -1085,10 +1086,16 @@ export function registerNativeBrowserShellHandlers(options: {
     },
   )
 
-  ipcMain.handle(NATIVE_BROWSER_SHELL_HIDE_CHANNEL, (event, rawShellId: string): boolean => {
+  ipcMain.handle(NATIVE_BROWSER_SHELL_HIDE_CHANNEL, (event, rawShellId: string, rawOptions?: unknown): boolean => {
     const adapter = options.windowAdapterForSender?.(event.sender)
-    if (adapter) return adapter.detach(String(rawShellId ?? '').slice(0, 256))
     const shellId = String(rawShellId ?? '').slice(0, 256)
+    const reset = Boolean(
+      rawOptions && typeof rawOptions === 'object' && !Array.isArray(rawOptions)
+      && (rawOptions as { reset?: unknown }).reset === true,
+    )
+    if (adapter) {
+      return reset && adapter.reset ? adapter.reset(shellId) : adapter.detach(shellId)
+    }
     if (!shellId || owners.get(shellId)?.sender !== event.sender) return false
     return releaseOwner(shellId, true)
   })

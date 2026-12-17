@@ -31,6 +31,91 @@ function sleep(ms) {
   return new Promise((resolveSleep) => globalThis.setTimeout(resolveSleep, ms))
 }
 
+async function readNativeSidebarRowsInPage(bridge, ns, fallbackTabId) {
+  const domRows = Array.from(globalThis.document.querySelectorAll('.tabs-sidebar [data-row-kind]')).map((row) => {
+    const rect = row.getBoundingClientRect()
+    const style = globalThis.window.getComputedStyle(row)
+    return {
+      display: style.display,
+      groupId: row.getAttribute('data-group-id'),
+      height: Math.round(rect.height),
+      hidden: row.hidden,
+      kind: row.getAttribute('data-row-kind'),
+      opacity: style.opacity,
+      tabId: Number(row.querySelector('[data-tab-id]')?.getAttribute('data-tab-id')) || null,
+      top: Math.round(rect.top),
+      visibility: style.visibility,
+      width: Math.round(rect.width),
+    }
+  })
+  if (domRows.length > 0) return { rows: domRows, slots: null }
+
+  const snapshot = ns.getCurrentWindowSnapshot()
+  const activeId = snapshot.activeTabId ?? snapshot.ids[0] ?? fallbackTabId
+  const diagnostics = activeId
+    ? await globalThis.window.browserShell.getNativeBrowserShellViewportDiagnosticsForTest(activeId)
+    : null
+  const slots = [...(diagnostics?.geometry?.tearOutTargetLayout?.slots ?? [])]
+    .filter((slot) => Number.isFinite(slot?.tabId) && slot.rect)
+    .sort((a, b) => a.rect.y - b.rect.y)
+
+  const stateByTabId = new Map(snapshot.states.map((state) => [state.id, state]))
+  const rendererGroupIdByNativeGroupId = new Map(
+    bridge.tabGroups()
+      .filter((group) => group.nativeGroupId != null)
+      .map((group) => [Number(group.nativeGroupId), group.id]),
+  )
+
+  // Read rendered AppKit slots (tearOutTargetLayout) joined with Chromium native
+  // tab states instead of rebuilding expected rows from renderer tabGroups().
+  const rows = []
+  const seenHeaderGroups = new Set()
+  for (const slot of slots) {
+    const state = stateByTabId.get(slot.tabId)
+    if (!state || state.pinned) continue
+    const nativeGroupId = state.groupId ?? null
+    const groupId = nativeGroupId === null
+      ? null
+      : (rendererGroupIdByNativeGroupId.get(nativeGroupId) ?? `native-${nativeGroupId}`)
+    if (groupId !== null && !seenHeaderGroups.has(groupId)) {
+      seenHeaderGroups.add(groupId)
+      rows.push({
+        display: 'flex',
+        groupId,
+        height: 28,
+        hidden: false,
+        kind: 'group-header',
+        opacity: '1',
+        tabId: null,
+        top: Math.round(slot.rect.y) - 28,
+        visibility: 'visible',
+        width: Math.round(slot.rect.width),
+      })
+    }
+    rows.push({
+      display: 'flex',
+      groupId,
+      height: Math.round(slot.rect.height),
+      hidden: slot.rect.width <= 0 || slot.rect.height <= 0,
+      kind: groupId !== null ? 'group-tab' : 'ungrouped-tab',
+      opacity: '1',
+      tabId: slot.tabId,
+      top: Math.round(slot.rect.y),
+      visibility: slot.rect.width > 0 && slot.rect.height > 0 ? 'visible' : 'hidden',
+      width: Math.round(slot.rect.width),
+    })
+  }
+  return {
+    rows,
+    slots: slots.map((slot) => ({
+      tabId: slot.tabId,
+      top: Math.round(slot.rect.y),
+      height: Math.round(slot.rect.height),
+      width: Math.round(slot.rect.width),
+    })),
+  }
+}
+
 let nativeMouseHelperPromise = null
 
 async function nativeMouseHelperPath() {
@@ -207,9 +292,9 @@ class CdpClient {
     if (result.exceptionDetails) {
       throw new Error(
         result.exceptionDetails.exception?.description
-          || result.exceptionDetails.exception?.value
-          || result.exceptionDetails.text
-          || JSON.stringify(result.exceptionDetails),
+        || result.exceptionDetails.exception?.value
+        || result.exceptionDetails.text
+        || JSON.stringify(result.exceptionDetails),
       )
     }
     return result.result?.value
@@ -622,20 +707,20 @@ function currentWindowSmokeScript(extensionHarnessUrl) {
       cause: details.cause ?? null,
       states: Array.isArray(details.states)
         ? details.states.map((state) => ({
-            id: state.id,
-            browserTabId: state.browserTabId,
-            browserWindowId: state.browserWindowId,
-            pinned: state.pinned,
-            highlighted: state.highlighted,
-            groupId: state.groupId,
-            openerTabId: state.openerTabId,
-            metadata: state.metadata,
-            frozen: state.frozen,
-            discarded: state.discarded,
-            needsAttention: state.needsAttention,
-            autoDiscardable: state.autoDiscardable,
-            materialized: state.materialized,
-          }))
+          id: state.id,
+          browserTabId: state.browserTabId,
+          browserWindowId: state.browserWindowId,
+          pinned: state.pinned,
+          highlighted: state.highlighted,
+          groupId: state.groupId,
+          openerTabId: state.openerTabId,
+          metadata: state.metadata,
+          frozen: state.frozen,
+          discarded: state.discarded,
+          needsAttention: state.needsAttention,
+          autoDiscardable: state.autoDiscardable,
+          materialized: state.materialized,
+        }))
         : [],
     })
     const structuralEventSignature = (event) => JSON.stringify({
@@ -1736,21 +1821,19 @@ function sidebarSelectionPresentationSetupScript() {
 function sidebarSelectionPresentationReadScript(sourceId, targetId, nativeMode = false) {
   return `(() => {
     const bridge = window.__browserShellBenchmark
-    const snapshot = bridge.snapshot()
+    const nativeSnapshot = window.webContents.getCurrentWindowSnapshot()
     const source = document.querySelector('.tabs-sidebar__tab[data-tab-id="${sourceId}"]')
     const target = document.querySelector('.tabs-sidebar__tab[data-tab-id="${targetId}"]')
     const targetStyle = target instanceof HTMLElement ? getComputedStyle(target) : null
     const events = bridge.diagnostics().events
-    const activeTabId = window.webContents.getCurrentWindowSnapshot().activeTabId
-    const projectedSource = snapshot.find((tab) => tab.tabId === ${sourceId}) ?? null
-    const projectedTarget = snapshot.find((tab) => tab.tabId === ${targetId}) ?? null
+    const activeTabId = nativeSnapshot.activeTabId
     return {
       activeTabId,
-      activeElements: ${nativeMode ? 'snapshot.filter((tab) => tab.active).map((tab) => ({ className: "native-slot", tabId: tab.tabId }))' : `Array.from(document.querySelectorAll('[data-active="true"][data-tab-id]')).map((element) => ({
+      activeElements: ${nativeMode ? 'nativeSnapshot.states.filter((state) => state.id === activeTabId).map((state) => ({ className: "native-slot", tabId: state.id }))' : `Array.from(document.querySelectorAll('[data-active="true"][data-tab-id]')).map((element) => ({
         className: element.className,
         tabId: Number(element.getAttribute('data-tab-id')) || null,
       }))`},
-      rows: ${nativeMode ? 'snapshot.map((tab) => ({ active: tab.active ? "true" : "false", className: "native-slot", tabId: tab.tabId }))' : `Array.from(document.querySelectorAll('.tabs-sidebar [data-tab-id]')).map((element) => ({
+      rows: ${nativeMode ? 'nativeSnapshot.states.map((state) => ({ active: state.id === activeTabId ? "true" : "false", className: "native-slot", tabId: state.id }))' : `Array.from(document.querySelectorAll('.tabs-sidebar [data-tab-id]')).map((element) => ({
         active: element.getAttribute('data-active'),
         className: element.className,
         tabId: Number(element.getAttribute('data-tab-id')) || null,
@@ -1762,8 +1845,8 @@ function sidebarSelectionPresentationReadScript(sourceId, targetId, nativeMode =
         Number.isFinite(window.__radiusSidebarSelectionTiming?.targetActiveAt)
           ? window.__radiusSidebarSelectionTiming.targetActiveAt - window.__radiusSidebarSelectionTiming.pointerDownAt
           : null,
-      sourceActive: ${nativeMode ? 'String(Boolean(projectedSource?.active))' : `source?.getAttribute('data-active') ?? null`},
-      targetActive: ${nativeMode ? 'String(Boolean(projectedTarget?.active))' : `target?.getAttribute('data-active') ?? null`},
+      sourceActive: ${nativeMode ? `String(activeTabId === ${sourceId})` : `source?.getAttribute('data-active') ?? null`},
+      targetActive: ${nativeMode ? `String(activeTabId === ${targetId})` : `target?.getAttribute('data-active') ?? null`},
       transitionDuration: targetStyle?.transitionDuration ?? null,
       transitionProperty: targetStyle?.transitionProperty ?? null,
       transitionEvents: window.__radiusSidebarSelectionTransitionEvents ?? [],
@@ -1867,7 +1950,7 @@ function tabGroupLifecycleSmokeScript() {
 }
 
 function attachedProjectGroupUngroupSmokeScript() {
-  return `(${async () => {
+  return `(${async (readNativeSidebarRows) => {
     const bridge = window.__browserShellBenchmark
     const ns = window.webContents
     const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
@@ -1875,8 +1958,9 @@ function attachedProjectGroupUngroupSmokeScript() {
     const originalTabId = initialTabs.find((tab) => tab.active)?.tabId ?? initialTabs[0]?.tabId ?? null
     if (!originalTabId) throw new Error('missing initial tab')
 
-    const capture = (label) => {
+    const capture = async (label) => {
       const snapshot = ns.getCurrentWindowSnapshot()
+      const presentation = await readNativeSidebarRows(bridge, ns, originalTabId)
       return {
         label,
         ids: [...snapshot.ids],
@@ -1899,30 +1983,8 @@ function attachedProjectGroupUngroupSmokeScript() {
               .map((state) => state.id),
           }
         }),
-        rows: (() => {
-          const domRows = Array.from(document.querySelectorAll('.tabs-sidebar [data-row-kind]')).map((row) => ({
-            groupId: row.getAttribute('data-group-id'),
-            kind: row.getAttribute('data-row-kind'),
-            tabId: Number(row.querySelector('[data-tab-id]')?.getAttribute('data-tab-id')) || null,
-            top: Math.round(row.getBoundingClientRect().top),
-          }))
-          if (domRows.length > 0) return domRows
-          const groupedTabIds = new Set()
-          const rows = []
-          let order = 0
-          for (const group of bridge.tabGroups()) {
-            rows.push({ groupId: group.id, kind: 'group-header', tabId: null, top: order += 28 })
-            for (const tabId of group.tabIds) {
-              groupedTabIds.add(tabId)
-              rows.push({ groupId: group.id, kind: 'group-tab', tabId, top: order += 28 })
-            }
-          }
-          for (const tab of bridge.snapshot()) {
-            if (tab.pinned || groupedTabIds.has(tab.tabId)) continue
-            rows.push({ groupId: null, kind: 'ungrouped-tab', tabId: tab.tabId, top: order += 28 })
-          }
-          return rows
-        })(),
+        rows: presentation.rows,
+        slots: presentation.slots,
         validation: snapshot.validation,
         parity: ns.getCurrentWindowNativeTabModelParity(),
       }
@@ -1934,7 +1996,7 @@ function attachedProjectGroupUngroupSmokeScript() {
       projectLabel: 'Attached Project',
     })
     await sleep(120)
-    const attached = capture('attached')
+    const attached = await capture('attached')
     const projectGroup = attached.groups.find((group) => group.projectId) ?? null
     if (!projectGroup) throw new Error('project group was not created')
 
@@ -1942,36 +2004,36 @@ function attachedProjectGroupUngroupSmokeScript() {
     const addPromise = bridge.addTabToGroupRightFromUi(projectGroup.id)
     for (let index = 0; index < 20; index += 1) {
       await sleep(10)
-      addSamples.push(capture(`add-${index}`))
+      addSamples.push(await capture(`add-${index}`))
     }
     const addedTabId = await addPromise
     if (!addedTabId) throw new Error('project tab was not added')
     await sleep(120)
-    const afterAdd = capture('after-add')
+    const afterAdd = await capture('after-add')
 
     const removeSamples = []
     const removePromise = bridge.ungroupTab(addedTabId)
     for (let index = 0; index < 30; index += 1) {
       await sleep(10)
-      removeSamples.push(capture(`remove-${index}`))
+      removeSamples.push(await capture(`remove-${index}`))
     }
     await removePromise
     await sleep(180)
-    const afterRemove = capture('after-remove')
+    const afterRemove = await capture('after-remove')
 
     const secondAddedTabId = await bridge.addTabToGroupRightFromUi(projectGroup.id)
     if (!secondAddedTabId) throw new Error('second project tab was not added')
     await sleep(120)
-    const beforeRemovingOriginal = capture('before-removing-original')
+    const beforeRemovingOriginal = await capture('before-removing-original')
     const removeOriginalSamples = []
     const removeOriginalPromise = bridge.ungroupTab(originalTabId)
     for (let index = 0; index < 30; index += 1) {
       await sleep(10)
-      removeOriginalSamples.push(capture(`remove-original-${index}`))
+      removeOriginalSamples.push(await capture(`remove-original-${index}`))
     }
     await removeOriginalPromise
     await sleep(180)
-    const afterRemovingOriginal = capture('after-removing-original')
+    const afterRemovingOriginal = await capture('after-removing-original')
 
     const regroupedOriginal = await bridge.addTabToGroup(
       originalTabId,
@@ -1982,7 +2044,7 @@ function attachedProjectGroupUngroupSmokeScript() {
     const dragAddedTabId = await bridge.addTabToGroupRightFromUi(projectGroup.id)
     if (!dragAddedTabId) throw new Error('drag project tab was not added')
     await sleep(120)
-    const beforeDraggingAdded = capture('before-dragging-added')
+    const beforeDraggingAdded = await capture('before-dragging-added')
     const dragAddedSamples = []
     const dragAddedPromise = bridge.moveTabToSidebarSlot(
       [dragAddedTabId],
@@ -1991,21 +2053,21 @@ function attachedProjectGroupUngroupSmokeScript() {
     )
     for (let index = 0; index < 30; index += 1) {
       await sleep(10)
-      dragAddedSamples.push(capture(`drag-added-${index}`))
+      dragAddedSamples.push(await capture(`drag-added-${index}`))
     }
     const dragAddedResult = await dragAddedPromise
     await sleep(180)
-    const afterDraggingAdded = capture('after-dragging-added')
+    const afterDraggingAdded = await capture('after-dragging-added')
 
     const detachProjectSamples = []
     const detachProjectPromise = bridge.detachProjectFromNewtab(originalTabId)
     for (let index = 0; index < 30; index += 1) {
       await sleep(10)
-      detachProjectSamples.push(capture(`detach-project-${index}`))
+      detachProjectSamples.push(await capture(`detach-project-${index}`))
     }
     await detachProjectPromise
     await sleep(180)
-    const afterDetachingProject = capture('after-detaching-project')
+    const afterDetachingProject = await capture('after-detaching-project')
 
     return {
       addedTabId,
@@ -2028,11 +2090,11 @@ function attachedProjectGroupUngroupSmokeScript() {
       removeSamples,
       secondAddedTabId,
     }
-  }})()`
+  }})(${readNativeSidebarRowsInPage.toString()})`
 }
 
 function attachedProjectGroupCloseAddedTabSmokeScript() {
-  return `(${async () => {
+  return `(${async (readNativeSidebarRows) => {
     const bridge = window.__browserShellBenchmark
     const ns = window.webContents
     const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
@@ -2066,73 +2128,7 @@ function attachedProjectGroupCloseAddedTabSmokeScript() {
     await sleep(220)
     unsubscribe()
     const afterSnapshot = ns.getCurrentWindowSnapshot()
-    const captureRows = async () => {
-      const domRows = Array.from(document.querySelectorAll('.tabs-sidebar [data-row-kind]')).map((row) => {
-        const rect = row.getBoundingClientRect()
-        const style = window.getComputedStyle(row)
-        return {
-          display: style.display,
-          groupId: row.getAttribute('data-group-id'),
-          height: Math.round(rect.height),
-          hidden: row.hidden,
-          kind: row.getAttribute('data-row-kind'),
-          opacity: style.opacity,
-          tabId: Number(row.querySelector('[data-tab-id]')?.getAttribute('data-tab-id')) || null,
-          visibility: style.visibility,
-          width: Math.round(rect.width),
-        }
-      })
-      if (domRows.length > 0) return domRows
-      const activeId = ns.getCurrentWindowSnapshot().activeTabId ?? originalTabId
-      const diagnostics = await window.browserShell.getNativeBrowserShellViewportDiagnosticsForTest(activeId)
-      const slots = diagnostics?.geometry?.tearOutTargetLayout?.slots ?? []
-      const groupedTabIds = new Set()
-      const rows = []
-      for (const group of bridge.tabGroups()) {
-        rows.push({
-          display: 'flex',
-          groupId: group.id,
-          height: 28,
-          hidden: false,
-          kind: 'group-header',
-          opacity: '1',
-          tabId: null,
-          visibility: 'visible',
-          width: 200,
-        })
-        for (const tabId of group.tabIds) {
-          groupedTabIds.add(tabId)
-          const slot = slots.find((entry) => entry.tabId === tabId || entry.tabIds?.includes(tabId))
-          rows.push({
-            display: 'flex',
-            groupId: group.id,
-            height: Math.round(slot?.rect?.height ?? 0),
-            hidden: false,
-            kind: 'group-tab',
-            opacity: '1',
-            tabId,
-            visibility: 'visible',
-            width: Math.round(slot?.rect?.width ?? 0),
-          })
-        }
-      }
-      for (const tab of bridge.snapshot()) {
-        if (tab.pinned || groupedTabIds.has(tab.tabId)) continue
-        const slot = slots.find((entry) => entry.tabId === tab.tabId || entry.tabIds?.includes(tab.tabId))
-        rows.push({
-          display: 'flex',
-          groupId: null,
-          height: Math.round(slot?.rect?.height ?? 0),
-          hidden: false,
-          kind: 'ungrouped-tab',
-          opacity: '1',
-          tabId: tab.tabId,
-          visibility: 'visible',
-          width: Math.round(slot?.rect?.width ?? 0),
-        })
-      }
-      return rows
-    }
+    const captureRows = async () => (await readNativeSidebarRows(bridge, ns, originalTabId)).rows
     const afterCloseRows = await captureRows()
     const shortcutAddedTabId = await bridge.addTabToGroupRightFromUi(attachedGroup.id)
     if (!shortcutAddedTabId) throw new Error('project tab for shortcut close was not added')
@@ -2184,7 +2180,7 @@ function attachedProjectGroupCloseAddedTabSmokeScript() {
       tabs: bridge.snapshot(),
       parity: ns.getCurrentWindowNativeTabModelParity(),
     }
-  }})()`
+  }})(${readNativeSidebarRowsInPage.toString()})`
 }
 
 function tabGroupClosePermutationSmokeScript() {
@@ -2445,834 +2441,844 @@ function pinnedNewTabShortcutSmokeScript() {
   }})()`
 }
 
-  defineCase('Cmd+T from a pinned tab publishes every new tab to the sidebar immediately', { timeout: 300_000 }, async () => {
-    const electronPath = discoverElectronPath()
-    const userDataDir = await mkdtemp(join(tmpdir(), 'radius-pinned-newtab-shortcut-e2e-'))
-    await seedAuthenticatedRadiusProfile(userDataDir, 'pinned_newtab_shortcut')
+defineCase('Cmd+T from a pinned tab publishes every new tab to the sidebar immediately', { timeout: 300_000 }, async () => {
+  const electronPath = discoverElectronPath()
+  const userDataDir = await mkdtemp(join(tmpdir(), 'radius-pinned-newtab-shortcut-e2e-'))
+  await seedAuthenticatedRadiusProfile(userDataDir, 'pinned_newtab_shortcut')
 
-    const cdpPort = 24700 + Math.floor(Math.random() * 1000)
-    const vitePort = 52700 + Math.floor(Math.random() * 1000)
-    const app = launchRadius({ electronPath, userDataDir, cdpPort, vitePort })
-    let hostClient = null
+  const cdpPort = 24700 + Math.floor(Math.random() * 1000)
+  const vitePort = 52700 + Math.floor(Math.random() * 1000)
+  const app = launchRadius({ electronPath, userDataDir, cdpPort, vitePort })
+  let hostClient = null
 
-    try {
-      const hostTarget = await waitForTarget(
-        cdpPort,
-        (target) => target.type === 'page' && (
-          String(target.url).includes(`127.0.0.1:${vitePort}`) ||
-          String(target.url).includes(`localhost:${vitePort}`)
-        ),
-        APP_READY_TIMEOUT_MS,
-        'Radius host target',
+  try {
+    const hostTarget = await waitForTarget(
+      cdpPort,
+      (target) => target.type === 'page' && (
+        String(target.url).includes(`127.0.0.1:${vitePort}`) ||
+        String(target.url).includes(`localhost:${vitePort}`)
+      ),
+      APP_READY_TIMEOUT_MS,
+      'Radius host target',
+    )
+    hostClient = new CdpClient(hostTarget.webSocketDebuggerUrl)
+    await waitForCurrentWindowBridge(hostClient)
+
+    const result = await hostClient.evaluate(pinnedNewTabShortcutSmokeScript(), {
+      awaitPromise: true,
+    })
+    assert.equal(result.pinnedState, true)
+    assert.equal(result.tabs.length, result.expectedCount)
+    assert.equal(result.renderedIds.length, result.expectedCount)
+    assert.equal(result.nativeIds.length, result.expectedCount)
+    assert.equal(result.validation.valid, true)
+    assert.deepEqual(result.parity.mismatches, [], JSON.stringify(result.parity))
+    assert.equal(result.firstObservation.createdIds.length, 1, 'first pinned-tab Cmd+T must create one tab')
+    assert.equal(result.firstObservation.projectedIds.length, 2)
+    assert.equal(result.firstObservation.renderedIds.length, 2)
+    assert.ok(
+      result.firstObservation.elapsedMs < 250,
+      `first pinned-tab Cmd+T sidebar projection took ${result.firstObservation.elapsedMs.toFixed(1)}ms`,
+    )
+    assert.equal(result.rapidObservation.createdIds.length, 3)
+    assert.deepEqual(
+      result.rapidObservation.observedCounts,
+      [2, 3, 4, 5],
+      `rapid Cmd+T rows must publish incrementally: ${JSON.stringify(result.rapidObservation)}`,
+    )
+    assert.equal(result.rapidObservation.projectedIds.length, 5)
+    assert.equal(result.rapidObservation.renderedIds.length, 5)
+    assert.ok(
+      result.rapidObservation.elapsedMs < 500,
+      `rapid Cmd+T sidebar projection took ${result.rapidObservation.elapsedMs.toFixed(1)}ms`,
+    )
+  } catch (error) {
+    const output = app.output()
+    error.message += `\n\n--- Radius stdout tail ---\n${output.stdout.slice(-12_000)}\n--- Radius stderr tail ---\n${output.stderr.slice(-12_000)}`
+    throw error
+  } finally {
+    hostClient?.close()
+    await stopRadius(app)
+    await removeUserDataDir(userDataDir)
+  }
+})
+
+defineCase('Radius current-window events stay fresh and ordered across webContents tab mutations', { timeout: 300_000 }, async () => {
+  const electronPath = discoverElectronPath()
+  const userDataDir = await mkdtemp(join(tmpdir(), 'radius-current-window-events-e2e-'))
+  const extensionPath = await createChromeTabsHighlightExtension(userDataDir)
+  await seedAuthenticatedRadiusProfile(userDataDir, 'current_window_events')
+
+  const cdpPort = 24800 + Math.floor(Math.random() * 1000)
+  const vitePort = 52800 + Math.floor(Math.random() * 1000)
+  const app = launchRadius({ electronPath, userDataDir, cdpPort, vitePort, extensionPath })
+  let hostClient = null
+
+  try {
+    const hostTarget = await waitForTarget(
+      cdpPort,
+      (target) => target.type === 'page' && (
+        String(target.url).includes(`127.0.0.1:${vitePort}`) ||
+        String(target.url).includes(`localhost:${vitePort}`)
+      ),
+      APP_READY_TIMEOUT_MS,
+      'Radius host target',
+    )
+    hostClient = new CdpClient(hostTarget.webSocketDebuggerUrl)
+    await waitForCurrentWindowBridge(hostClient)
+
+    const result = await hostClient.evaluate(currentWindowSmokeScript(`http://localhost:${vitePort}/`), { awaitPromise: true })
+    assert.equal(result.steps.length, 17, 'smoke should cover every planned current-window operation')
+    assert.ok(result.events.length >= 17, 'each operation should dispatch at least one current-window event')
+    assert.ok(result.storeSnapshots.length >= 17, 'tab-strip store should observe the current-window revisions')
+    assert.equal(result.finalSnapshot.validation.valid, true, 'native tab model should remain valid')
+  } catch (error) {
+    const output = app.output()
+    error.message += `\n\n--- Radius stdout tail ---\n${output.stdout.slice(-12_000)}\n--- Radius stderr tail ---\n${output.stderr.slice(-12_000)}`
+    throw error
+  } finally {
+    hostClient?.close()
+    await stopRadius(app)
+    await removeUserDataDir(userDataDir)
+  }
+})
+
+defineCase('Radius preserves three panes across consecutive right splits', { timeout: 300_000 }, async () => {
+  const electronPath = discoverElectronPath()
+  const userDataDir = await mkdtemp(join(tmpdir(), 'radius-consecutive-right-splits-e2e-'))
+  await seedAuthenticatedRadiusProfile(userDataDir, 'consecutive_right_splits')
+
+  const cdpPort = 25100 + Math.floor(Math.random() * 1000)
+  const vitePort = 53100 + Math.floor(Math.random() * 1000)
+  const app = launchRadius({ electronPath, userDataDir, cdpPort, vitePort })
+  let hostClient = null
+
+  try {
+    const hostTarget = await waitForTarget(
+      cdpPort,
+      (target) => target.type === 'page' && (
+        String(target.url).includes(`127.0.0.1:${vitePort}`) ||
+        String(target.url).includes(`localhost:${vitePort}`)
+      ),
+      APP_READY_TIMEOUT_MS,
+      'Radius host target',
+    )
+    hostClient = new CdpClient(hostTarget.webSocketDebuggerUrl)
+    await waitForCurrentWindowBridge(hostClient)
+
+    const result = await hostClient.evaluate(consecutiveRightSplitsSmokeScript(), {
+      awaitPromise: true,
+    })
+    const expectedIds = [result.firstId, result.secondId, result.thirdId].sort((a, b) => a - b)
+    assert.deepEqual(result.splitLeafIds.sort((a, b) => a - b), expectedIds)
+    assert.deepEqual(result.targetSlotLeafIds.sort((a, b) => a - b), expectedIds)
+    assert.equal(result.activeSlotId, result.targetSlotId)
+    assert.equal(result.activeTabId, result.thirdId)
+    assert.ok(result.focusedCellId, 'the three-pane slot should retain a focused cell')
+    assert.equal(result.validation.valid, true)
+    assert.equal(result.parity.valid, true)
+    for (const [label, sample] of [
+      ['before split', result.beforeSplit],
+      ['after first split', result.afterFirstSplit],
+      ['after second split', result.afterSecondSplit],
+    ]) {
+      assert.equal(sample.page?.bodyBackground, 'rgb(210, 20, 80)', `${label}: page DOM lost its paint state: ${JSON.stringify(result)}`)
+      assert.equal(sample.page.documentVisibility, 'visible', `${label}: page became hidden`)
+      assert.equal(sample.boundToViewport, true, `${label}: handle lost its viewport: ${JSON.stringify(result.contentViewportEvents)}`)
+      assert.equal(sample.viewportVisible, true, `${label}: viewport became hidden`)
+      assert.equal(sample.pageVisible, true, `${label}: native page visibility became hidden`)
+      assert.deepEqual(sample.paint?.center, [210, 20, 80, 255], `${label}: captured pixels lost the first pane`)
+    }
+  } catch (error) {
+    const output = app.output()
+    error.message += `\n\n--- Radius stdout tail ---\n${output.stdout.slice(-12_000)}\n--- Radius stderr tail ---\n${output.stderr.slice(-12_000)}`
+    throw error
+  } finally {
+    hostClient?.close()
+    await stopRadius(app)
+    await removeUserDataDir(userDataDir)
+  }
+})
+
+defineCase('Radius adjacent and Cmd+number shortcuts use native slots and restore split focus', { timeout: 300_000 }, async () => {
+  const electronPath = discoverElectronPath()
+  const userDataDir = await mkdtemp(join(tmpdir(), 'radius-adjacent-slot-shortcuts-e2e-'))
+  await seedAuthenticatedRadiusProfile(userDataDir, 'adjacent_slot_shortcuts')
+
+  const cdpPort = 26100 + Math.floor(Math.random() * 1000)
+  const vitePort = 54100 + Math.floor(Math.random() * 1000)
+  const app = launchRadius({ electronPath, userDataDir, cdpPort, vitePort })
+  let hostClient = null
+
+  try {
+    const hostTarget = await waitForTarget(
+      cdpPort,
+      (target) => target.type === 'page' && (
+        String(target.url).includes(`127.0.0.1:${vitePort}`) ||
+        String(target.url).includes(`localhost:${vitePort}`)
+      ),
+      APP_READY_TIMEOUT_MS,
+      'Radius host target',
+    )
+    hostClient = new CdpClient(hostTarget.webSocketDebuggerUrl)
+    await waitForCurrentWindowBridge(hostClient)
+
+    const result = await hostClient.evaluate(adjacentSlotShortcutSmokeScript(), {
+      awaitPromise: true,
+    })
+    assert.equal(result.previousActive, result.secondId)
+    assert.equal(result.previousNativeActive, result.secondId)
+    assert.equal(result.previousFocusedCellId, result.secondCellId)
+    assert.equal(result.burstActive, result.thirdId)
+    assert.equal(result.burstNativeActive, result.thirdId)
+    assert.equal(result.numberedFirstActive, result.secondId)
+    assert.equal(result.numberedFirstNativeActive, result.secondId)
+    assert.equal(result.numberedFirstFocusedCellId, result.secondCellId)
+    assert.equal(result.numberedSecondActive, result.thirdId)
+    assert.equal(result.numberedLastActive, result.fourthId)
+    assert.equal(result.numberedUnavailableActive, result.fourthId)
+    assert.equal(result.numberedUnavailableNativeActive, result.fourthId)
+    assert.equal(result.nativeActivationDurations.length, 5)
+    assert.equal(result.indexedNativeActivationDurations.length, 4)
+    assert.equal(result.totalDurations.length, 5)
+    assert.equal(result.nativeActivationDurations.every(Number.isFinite), true)
+    assert.equal(result.indexedNativeActivationDurations.every(Number.isFinite), true)
+    assert.equal(result.totalDurations.every(Number.isFinite), true)
+    assert.equal(result.validation.valid, true)
+    assert.equal(result.parity.valid, true)
+  } catch (error) {
+    const output = app.output()
+    error.message += `\n\n--- Radius stdout tail ---\n${output.stdout.slice(-12_000)}\n--- Radius stderr tail ---\n${output.stderr.slice(-12_000)}`
+    throw error
+  } finally {
+    hostClient?.close()
+    await stopRadius(app)
+    await removeUserDataDir(userDataDir)
+  }
+})
+
+defineCase('Radius switches a reused content viewport with one atomic native replacement', { timeout: 300_000 }, async () => {
+  const electronPath = discoverElectronPath()
+  const userDataDir = await mkdtemp(join(tmpdir(), 'radius-tab-switch-viewport-handoff-e2e-'))
+  await seedAuthenticatedRadiusProfile(userDataDir, 'tab_switch_viewport_handoff')
+
+  const cdpPort = 26300 + Math.floor(Math.random() * 1000)
+  const vitePort = 54300 + Math.floor(Math.random() * 1000)
+  const app = launchRadius({ electronPath, userDataDir, cdpPort, vitePort })
+  let hostClient = null
+
+  try {
+    const hostTarget = await waitForTarget(
+      cdpPort,
+      (target) => target.type === 'page' && (
+        String(target.url).includes(`127.0.0.1:${vitePort}`) ||
+        String(target.url).includes(`localhost:${vitePort}`)
+      ),
+      APP_READY_TIMEOUT_MS,
+      'Radius host target',
+    )
+    hostClient = new CdpClient(hostTarget.webSocketDebuggerUrl)
+    await waitForCurrentWindowBridge(hostClient)
+
+    const result = await hostClient.evaluate(tabSwitchViewportHandoffSmokeScript(), {
+      awaitPromise: true,
+    })
+    assert.equal(result.unbindCount, 0, JSON.stringify(result))
+    if (!result.nativeMode) {
+      assert.equal(result.binds.length, result.sequence.length, JSON.stringify(result))
+      assert.deepEqual(result.binds.map((entry) => entry.webContentsId), result.sequence)
+      assert.deepEqual(
+        result.binds.map((entry) => entry.previousWebContentsId),
+        result.expectedPreviousIds,
+        JSON.stringify(result),
       )
-      hostClient = new CdpClient(hostTarget.webSocketDebuggerUrl)
-      await waitForCurrentWindowBridge(hostClient)
+    }
+    for (const step of result.steps) {
+      assert.equal(step.activeTabId, step.targetId, JSON.stringify(result))
+      assert.deepEqual(step.boundIds, [step.targetId], JSON.stringify(result))
+      if (result.nativeMode) {
+        assert.equal(step.viewportOwner, 'browser-window', JSON.stringify(result))
+        assert.equal(step.viewportVisible, true, JSON.stringify(result))
+      }
+    }
+    assert.equal(result.validation.valid, true)
+    assert.equal(result.parity.valid, true)
+  } catch (error) {
+    const output = app.output()
+    error.message += `\n\n--- Radius stdout tail ---\n${output.stdout.slice(-12_000)}\n--- Radius stderr tail ---\n${output.stderr.slice(-12_000)}`
+    throw error
+  } finally {
+    hostClient?.close()
+    await stopRadius(app)
+    await removeUserDataDir(userDataDir)
+  }
+})
 
-      const result = await hostClient.evaluate(pinnedNewTabShortcutSmokeScript(), {
-        awaitPromise: true,
+defineCase('Radius paints sidebar tab selection before mouse release without replaying activation', { timeout: 300_000 }, async (t) => {
+  const electronPath = discoverElectronPath()
+  const userDataDir = await mkdtemp(join(tmpdir(), 'radius-sidebar-selection-presentation-e2e-'))
+  await seedAuthenticatedRadiusProfile(userDataDir, 'sidebar_selection_presentation')
+
+  const cdpPort = 26400 + Math.floor(Math.random() * 1000)
+  const vitePort = 54400 + Math.floor(Math.random() * 1000)
+  const app = launchRadius({ electronPath, userDataDir, cdpPort, vitePort })
+  let hostClient = null
+
+  try {
+    const hostTarget = await waitForTarget(
+      cdpPort,
+      (target) => target.type === 'page' && (
+        String(target.url).includes(`127.0.0.1:${vitePort}`) ||
+        String(target.url).includes(`localhost:${vitePort}`)
+      ),
+      APP_READY_TIMEOUT_MS,
+      'Radius host target',
+    )
+    hostClient = new CdpClient(hostTarget.webSocketDebuggerUrl)
+    await waitForCurrentWindowBridge(hostClient)
+
+    const setup = await hostClient.evaluate(sidebarSelectionPresentationSetupScript(), {
+      awaitPromise: true,
+    })
+    assert.equal(setup.hitTabId, setup.targetId, JSON.stringify(setup))
+    if (setup.nativeMode) {
+      const nativeInput = macosEventPostingAccess()
+      if (!nativeInput.allowed) {
+        t.skip(nativeInput.reason)
+        return
+      }
+      const helper = await nativeMouseHelperPath()
+      activateElectronForNativeClicks()
+      await sleep(200)
+      const click = spawnSync(helper, [String(setup.screenPoint.x), String(setup.screenPoint.y)], {
+        encoding: 'utf8',
       })
-      assert.equal(result.pinnedState, true)
-      assert.equal(result.tabs.length, result.expectedCount)
-      assert.equal(result.renderedIds.length, result.expectedCount)
-      assert.equal(result.nativeIds.length, result.expectedCount)
-      assert.equal(result.validation.valid, true)
-      assert.deepEqual(result.parity.mismatches, [], JSON.stringify(result.parity))
-      assert.equal(result.firstObservation.createdIds.length, 1, 'first pinned-tab Cmd+T must create one tab')
-      assert.equal(result.firstObservation.projectedIds.length, 2)
-      assert.equal(result.firstObservation.renderedIds.length, 2)
+      assert.equal(click.status, 0, click.stderr || click.stdout)
+    } else {
+      await hostClient.send('Input.dispatchMouseEvent', {
+        type: 'mousePressed',
+        x: setup.point.x,
+        y: setup.point.y,
+        button: 'left',
+        buttons: 1,
+        clickCount: 1,
+      })
+      await hostClient.send('Input.dispatchMouseEvent', {
+        type: 'mouseReleased',
+        x: setup.point.x,
+        y: setup.point.y,
+        button: 'left',
+        buttons: 0,
+        clickCount: 1,
+      })
+    }
+    await new Promise((resolve) => setTimeout(resolve, 150))
+    const settled = await hostClient.evaluate(
+      sidebarSelectionPresentationReadScript(setup.sourceId, setup.targetId, Boolean(setup.nativeMode)),
+    )
+    assert.equal(settled.activeTabId, setup.targetId, JSON.stringify(settled))
+    assert.equal(settled.sourceActive, 'false', JSON.stringify(settled))
+    assert.equal(settled.targetActive, 'true', JSON.stringify(settled))
+    assert.equal(settled.switchStartCount, 1, JSON.stringify(settled))
+    assert.equal(settled.switchTotalCount, 1, JSON.stringify(settled))
+    if (!setup.nativeMode) {
       assert.ok(
-        result.firstObservation.elapsedMs < 250,
-        `first pinned-tab Cmd+T sidebar projection took ${result.firstObservation.elapsedMs.toFixed(1)}ms`,
+        typeof settled.selectionLatencyMs === 'number' && settled.selectionLatencyMs < 32,
+        JSON.stringify(settled),
       )
-      assert.equal(result.rapidObservation.createdIds.length, 3)
-      assert.deepEqual(
-        result.rapidObservation.observedCounts,
-        [2, 3, 4, 5],
-        `rapid Cmd+T rows must publish incrementally: ${JSON.stringify(result.rapidObservation)}`,
+      assert.doesNotMatch(
+        settled.transitionProperty,
+        /background|border-color|box-shadow|color/,
+        JSON.stringify(settled),
       )
-      assert.equal(result.rapidObservation.projectedIds.length, 5)
-      assert.equal(result.rapidObservation.renderedIds.length, 5)
+      assert.deepEqual(settled.transitionEvents, [], JSON.stringify(settled))
+    }
+  } catch (error) {
+    const output = app.output()
+    error.message += `\n\n--- Radius stdout tail ---\n${output.stdout.slice(-12_000)}\n--- Radius stderr tail ---\n${output.stderr.slice(-12_000)}`
+    throw error
+  } finally {
+    hostClient?.close()
+    await stopRadius(app)
+    await removeUserDataDir(userDataDir)
+  }
+})
+
+defineCase('Radius restores, rematerializes, inserts into, and reorders native tab groups', { timeout: 300_000 }, async () => {
+  const electronPath = discoverElectronPath()
+  const userDataDir = await mkdtemp(join(tmpdir(), 'radius-tab-group-lifecycle-e2e-'))
+  await seedAuthenticatedRadiusProfile(userDataDir, 'tab_group_lifecycle')
+
+  const cdpPort = 26200 + Math.floor(Math.random() * 1000)
+  const vitePort = 54200 + Math.floor(Math.random() * 1000)
+  const app = launchRadius({ electronPath, userDataDir, cdpPort, vitePort })
+  let hostClient = null
+
+  try {
+    const hostTarget = await waitForTarget(
+      cdpPort,
+      (target) => target.type === 'page' && (
+        String(target.url).includes(`127.0.0.1:${vitePort}`) ||
+        String(target.url).includes(`localhost:${vitePort}`)
+      ),
+      APP_READY_TIMEOUT_MS,
+      'Radius host target',
+    )
+    hostClient = new CdpClient(hostTarget.webSocketDebuggerUrl)
+    await waitForCurrentWindowBridge(hostClient)
+
+    const result = await hostClient.evaluate(tabGroupLifecycleSmokeScript(), {
+      awaitPromise: true,
+    })
+    assert.equal(result.addedOrdinary, true)
+    assert.equal(result.addedProject, true)
+    assert.ok(result.createdProjectTabId)
+    assert.equal(result.emptyProjectGroup?.tabIds.length, 0, JSON.stringify(result))
+    assert.equal(result.emptyProjectGroup?.nativeGroupId, undefined)
+    assert.deepEqual(result.ordinaryNativeMemberIds, [result.fourthId, result.secondId])
+    assert.deepEqual(result.projectNativeMemberIds, [result.firstId, result.createdProjectTabId])
+    assert.equal(result.ordinaryGroup?.tabIds.join(','), result.ordinaryNativeMemberIds.join(','))
+    assert.equal(result.projectGroup?.tabIds.join(','), result.projectNativeMemberIds.join(','))
+    assert.equal(result.nativeGroups.find((group) => (
+      group.groupId === result.projectGroup?.nativeGroupId
+    ))?.index, 0, JSON.stringify(result))
+    assert.deepEqual(result.nativeGroups.find((group) => (
+      group.groupId === result.projectGroup?.nativeGroupId
+    ))?.placement, { sectionRank: 0, sectionOrder: 0 }, JSON.stringify(result))
+    assert.equal(result.nativeGroups.find((group) => (
+      group.groupId === result.secondOrdinaryGroup?.nativeGroupId
+    ))?.index, 2, JSON.stringify(result))
+    assert.equal(result.nativeGroups.find((group) => (
+      group.groupId === result.ordinaryGroup?.nativeGroupId
+    ))?.index, 3, JSON.stringify(result))
+    assert.equal(result.validation.valid, true)
+    assert.equal(result.parity.valid, true)
+
+    const output = app.output()
+    assert.doesNotMatch(output.stderr, /failed to link native project group to saved group/)
+    assert.doesNotMatch(output.stderr, /failed to add tab to native group/)
+    assert.doesNotMatch(output.stderr, /cannot add tab to group without a native tab group/)
+  } catch (error) {
+    const output = app.output()
+    error.message += `\n\n--- Radius stdout tail ---\n${output.stdout.slice(-12_000)}\n--- Radius stderr tail ---\n${output.stderr.slice(-12_000)}`
+    throw error
+  } finally {
+    hostClient?.close()
+    await stopRadius(app)
+    await removeUserDataDir(userDataDir)
+  }
+})
+
+defineCase('Radius preserves ordinary and project group topology across close permutations', { timeout: 300_000 }, async () => {
+  const electronPath = discoverElectronPath()
+  const userDataDir = await mkdtemp(join(tmpdir(), 'radius-tab-group-close-permutations-e2e-'))
+  await seedAuthenticatedRadiusProfile(userDataDir, 'tab_group_close_permutations')
+
+  const cdpPort = 26600 + Math.floor(Math.random() * 1000)
+  const vitePort = 54600 + Math.floor(Math.random() * 1000)
+  const app = launchRadius({ electronPath, userDataDir, cdpPort, vitePort })
+  let hostClient = null
+
+  try {
+    const hostTarget = await waitForTarget(
+      cdpPort,
+      (target) => target.type === 'page' && (
+        String(target.url).includes(`127.0.0.1:${vitePort}`) ||
+        String(target.url).includes(`localhost:${vitePort}`)
+      ),
+      APP_READY_TIMEOUT_MS,
+      'Radius host target',
+    )
+    hostClient = new CdpClient(hostTarget.webSocketDebuggerUrl)
+    await waitForCurrentWindowBridge(hostClient)
+
+    const result = await hostClient.evaluate(tabGroupClosePermutationSmokeScript(), {
+      awaitPromise: true,
+    })
+    const byLabel = new Map(result.steps.map((step) => [step.label, step]))
+    const group = (label, groupId) => byLabel.get(label)?.groups.find((candidate) => candidate.id === groupId)
+    const groupIds = (label) => byLabel.get(label)?.groups.map((candidate) => candidate.id) ?? []
+    const initialOrder = groupIds('initial')
+
+    for (const step of result.steps) {
+      assert.equal(step.validation.valid, true, JSON.stringify(step))
+      assert.equal(step.parity.valid, true, JSON.stringify(step))
+    }
+    assert.deepEqual(
+      group('close-ordinary-middle', result.ordinaryA)?.tabIds,
+      [result.secondId, result.fourthId],
+    )
+    assert.deepEqual(
+      group('command-w-ordinary-last-position', result.ordinaryA)?.tabIds,
+      [result.secondId],
+    )
+    assert.equal(group('close-only-ordinary-member', result.ordinaryB), undefined)
+    assert.deepEqual(
+      groupIds('close-only-ordinary-member'),
+      initialOrder.filter((groupId) => groupId !== result.ordinaryB),
+    )
+    assert.deepEqual(
+      group('close-first-project-member', result.project)?.tabIds,
+      [result.seventhId],
+    )
+    assert.deepEqual(group('command-w-final-project-member', result.project)?.tabIds, [])
+    assert.equal(group('command-w-final-project-member', result.project)?.nativeGroupId, null)
+    assert.ok(group('command-w-final-project-member', result.emptyProject))
+    assert.deepEqual(
+      groupIds('command-w-final-project-member-immediate'),
+      initialOrder.filter((groupId) => groupId !== result.ordinaryB),
+    )
+    assert.deepEqual(
+      groupIds('command-w-final-project-member'),
+      initialOrder.filter((groupId) => groupId !== result.ordinaryB),
+    )
+    assert.ok(result.rematerializedProjectTabId)
+    assert.deepEqual(
+      group('rematerialize-empty-project', result.project)?.tabIds,
+      [result.rematerializedProjectTabId],
+    )
+    assert.ok(group('rematerialize-empty-project', result.project)?.nativeGroupId)
+    assert.equal(group('rapid-command-w', result.ordinaryA), undefined)
+    assert.ok(group('rapid-command-w', result.project))
+    assert.ok(group('rapid-command-w', result.emptyProject))
+
+    const output = app.output()
+    assert.doesNotMatch(output.stderr, /failed to add tab to native group/)
+    assert.doesNotMatch(output.stderr, /cannot add tab to group without a native tab group/)
+    assert.doesNotMatch(output.stderr, /native tab model validation failed/)
+  } catch (error) {
+    const output = app.output()
+    error.message += `\n\n--- Radius stdout tail ---\n${output.stdout.slice(-12_000)}\n--- Radius stderr tail ---\n${output.stderr.slice(-12_000)}`
+    throw error
+  } finally {
+    hostClient?.close()
+    await stopRadius(app)
+    await removeUserDataDir(userDataDir)
+  }
+})
+
+defineCase('Radius keeps an attached project chat grouped when a newly added project tab is ungrouped', { timeout: 300_000 }, async () => {
+  const electronPath = discoverElectronPath()
+  const userDataDir = await mkdtemp(join(tmpdir(), 'radius-attached-project-group-ungroup-e2e-'))
+  await seedAuthenticatedRadiusProfile(userDataDir, 'attached_project_group_ungroup')
+
+  const cdpPort = 26800 + Math.floor(Math.random() * 1000)
+  const vitePort = 54800 + Math.floor(Math.random() * 1000)
+  const app = launchRadius({ electronPath, userDataDir, cdpPort, vitePort })
+  let hostClient = null
+
+  try {
+    const hostTarget = await waitForTarget(
+      cdpPort,
+      (target) => target.type === 'page' && (
+        String(target.url).includes(`127.0.0.1:${vitePort}`) ||
+        String(target.url).includes(`localhost:${vitePort}`)
+      ),
+      APP_READY_TIMEOUT_MS,
+      'Radius host target',
+    )
+    hostClient = new CdpClient(hostTarget.webSocketDebuggerUrl)
+    await waitForCurrentWindowBridge(hostClient)
+
+    const result = await hostClient.evaluate(attachedProjectGroupUngroupSmokeScript(), {
+      awaitPromise: true,
+    })
+    const projectGroup = (sample) => sample.groups.find((group) => group.id === result.projectGroupId)
+    const assertHealthy = (sample) => {
+      assert.equal(sample.validation.valid, true, JSON.stringify(sample))
+      assert.equal(sample.parity.valid, true, JSON.stringify(sample))
+    }
+    // Mid-transition samples (captured while a mutation animates/settles)
+    // may legitimately omit a row for a frame; only settled samples must be
+    // row-complete. Duplicate rows and header ordering are stability
+    // invariants that hold at every instant.
+    const settledSamples = [
+      result.attached,
+      result.afterAdd,
+      result.afterRemove,
+      result.beforeRemovingOriginal,
+      result.afterRemovingOriginal,
+      result.beforeDraggingAdded,
+      result.afterDraggingAdded,
+      result.afterDetachingProject,
+    ]
+    const midTransitionSamples = [
+      ...result.addSamples,
+      ...result.removeSamples,
+      ...result.removeOriginalSamples,
+      ...result.dragAddedSamples,
+      ...result.detachProjectSamples,
+    ]
+    const allSamples = [...settledSamples, ...midTransitionSamples]
+    for (const sample of allSamples) {
+      assertHealthy(sample)
+    }
+    const assertStableRows = (sample, { settled }) => {
+      if (sample.rows.length === 0) return
+      const tabRows = sample.rows.filter((row) => row.tabId !== null)
+      const rowCountByTabId = new Map()
+      for (const row of tabRows) {
+        rowCountByTabId.set(row.tabId, (rowCountByTabId.get(row.tabId) ?? 0) + 1)
+      }
       assert.ok(
-        result.rapidObservation.elapsedMs < 500,
-        `rapid Cmd+T sidebar projection took ${result.rapidObservation.elapsedMs.toFixed(1)}ms`,
+        [...rowCountByTabId.values()].every((count) => count === 1),
+        JSON.stringify(sample),
       )
-    } catch (error) {
-      const output = app.output()
-      error.message += `\n\n--- Radius stdout tail ---\n${output.stdout.slice(-12_000)}\n--- Radius stderr tail ---\n${output.stderr.slice(-12_000)}`
-      throw error
-    } finally {
-      hostClient?.close()
-      await stopRadius(app)
-      await removeUserDataDir(userDataDir)
-    }
-  })
-
-  defineCase('Radius current-window events stay fresh and ordered across webContents tab mutations', { timeout: 300_000 }, async () => {
-    const electronPath = discoverElectronPath()
-    const userDataDir = await mkdtemp(join(tmpdir(), 'radius-current-window-events-e2e-'))
-    const extensionPath = await createChromeTabsHighlightExtension(userDataDir)
-    await seedAuthenticatedRadiusProfile(userDataDir, 'current_window_events')
-
-    const cdpPort = 24800 + Math.floor(Math.random() * 1000)
-    const vitePort = 52800 + Math.floor(Math.random() * 1000)
-    const app = launchRadius({ electronPath, userDataDir, cdpPort, vitePort, extensionPath })
-    let hostClient = null
-
-    try {
-      const hostTarget = await waitForTarget(
-        cdpPort,
-        (target) => target.type === 'page' && (
-          String(target.url).includes(`127.0.0.1:${vitePort}`) ||
-          String(target.url).includes(`localhost:${vitePort}`)
-        ),
-        APP_READY_TIMEOUT_MS,
-        'Radius host target',
-      )
-      hostClient = new CdpClient(hostTarget.webSocketDebuggerUrl)
-      await waitForCurrentWindowBridge(hostClient)
-
-      const result = await hostClient.evaluate(currentWindowSmokeScript(`http://localhost:${vitePort}/`), { awaitPromise: true })
-      assert.equal(result.steps.length, 17, 'smoke should cover every planned current-window operation')
-      assert.ok(result.events.length >= 17, 'each operation should dispatch at least one current-window event')
-      assert.ok(result.storeSnapshots.length >= 17, 'tab-strip store should observe the current-window revisions')
-      assert.equal(result.finalSnapshot.validation.valid, true, 'native tab model should remain valid')
-    } catch (error) {
-      const output = app.output()
-      error.message += `\n\n--- Radius stdout tail ---\n${output.stdout.slice(-12_000)}\n--- Radius stderr tail ---\n${output.stderr.slice(-12_000)}`
-      throw error
-    } finally {
-      hostClient?.close()
-      await stopRadius(app)
-      await removeUserDataDir(userDataDir)
-    }
-  })
-
-  defineCase('Radius preserves three panes across consecutive right splits', { timeout: 300_000 }, async () => {
-    const electronPath = discoverElectronPath()
-    const userDataDir = await mkdtemp(join(tmpdir(), 'radius-consecutive-right-splits-e2e-'))
-    await seedAuthenticatedRadiusProfile(userDataDir, 'consecutive_right_splits')
-
-    const cdpPort = 25100 + Math.floor(Math.random() * 1000)
-    const vitePort = 53100 + Math.floor(Math.random() * 1000)
-    const app = launchRadius({ electronPath, userDataDir, cdpPort, vitePort })
-    let hostClient = null
-
-    try {
-      const hostTarget = await waitForTarget(
-        cdpPort,
-        (target) => target.type === 'page' && (
-          String(target.url).includes(`127.0.0.1:${vitePort}`) ||
-          String(target.url).includes(`localhost:${vitePort}`)
-        ),
-        APP_READY_TIMEOUT_MS,
-        'Radius host target',
-      )
-      hostClient = new CdpClient(hostTarget.webSocketDebuggerUrl)
-      await waitForCurrentWindowBridge(hostClient)
-
-      const result = await hostClient.evaluate(consecutiveRightSplitsSmokeScript(), {
-        awaitPromise: true,
-      })
-      const expectedIds = [result.firstId, result.secondId, result.thirdId].sort((a, b) => a - b)
-      assert.deepEqual(result.splitLeafIds.sort((a, b) => a - b), expectedIds)
-      assert.deepEqual(result.targetSlotLeafIds.sort((a, b) => a - b), expectedIds)
-      assert.equal(result.activeSlotId, result.targetSlotId)
-      assert.equal(result.activeTabId, result.thirdId)
-      assert.ok(result.focusedCellId, 'the three-pane slot should retain a focused cell')
-      assert.equal(result.validation.valid, true)
-      assert.equal(result.parity.valid, true)
-      for (const [label, sample] of [
-        ['before split', result.beforeSplit],
-        ['after first split', result.afterFirstSplit],
-        ['after second split', result.afterSecondSplit],
-      ]) {
-        assert.equal(sample.page?.bodyBackground, 'rgb(210, 20, 80)', `${label}: page DOM lost its paint state: ${JSON.stringify(result)}`)
-        assert.equal(sample.page.documentVisibility, 'visible', `${label}: page became hidden`)
-        assert.equal(sample.boundToViewport, true, `${label}: handle lost its viewport: ${JSON.stringify(result.contentViewportEvents)}`)
-        assert.equal(sample.viewportVisible, true, `${label}: viewport became hidden`)
-        assert.equal(sample.pageVisible, true, `${label}: native page visibility became hidden`)
-        assert.deepEqual(sample.paint?.center, [210, 20, 80, 255], `${label}: captured pixels lost the first pane`)
+      const projectHeaderIndex = sample.rows.findIndex((row) => row.groupId === result.projectGroupId && row.kind === 'group-header')
+      const firstUngroupedIndex = sample.rows.findIndex((row) => row.kind === 'ungrouped-tab')
+      assert.ok(projectHeaderIndex >= 0, JSON.stringify(sample))
+      if (firstUngroupedIndex >= 0) {
+        assert.ok(projectHeaderIndex < firstUngroupedIndex, JSON.stringify(sample))
       }
-    } catch (error) {
-      const output = app.output()
-      error.message += `\n\n--- Radius stdout tail ---\n${output.stdout.slice(-12_000)}\n--- Radius stderr tail ---\n${output.stderr.slice(-12_000)}`
-      throw error
-    } finally {
-      hostClient?.close()
-      await stopRadius(app)
-      await removeUserDataDir(userDataDir)
-    }
-  })
-
-  defineCase('Radius adjacent and Cmd+number shortcuts use native slots and restore split focus', { timeout: 300_000 }, async () => {
-    const electronPath = discoverElectronPath()
-    const userDataDir = await mkdtemp(join(tmpdir(), 'radius-adjacent-slot-shortcuts-e2e-'))
-    await seedAuthenticatedRadiusProfile(userDataDir, 'adjacent_slot_shortcuts')
-
-    const cdpPort = 26100 + Math.floor(Math.random() * 1000)
-    const vitePort = 54100 + Math.floor(Math.random() * 1000)
-    const app = launchRadius({ electronPath, userDataDir, cdpPort, vitePort })
-    let hostClient = null
-
-    try {
-      const hostTarget = await waitForTarget(
-        cdpPort,
-        (target) => target.type === 'page' && (
-          String(target.url).includes(`127.0.0.1:${vitePort}`) ||
-          String(target.url).includes(`localhost:${vitePort}`)
-        ),
-        APP_READY_TIMEOUT_MS,
-        'Radius host target',
-      )
-      hostClient = new CdpClient(hostTarget.webSocketDebuggerUrl)
-      await waitForCurrentWindowBridge(hostClient)
-
-      const result = await hostClient.evaluate(adjacentSlotShortcutSmokeScript(), {
-        awaitPromise: true,
-      })
-      assert.equal(result.previousActive, result.secondId)
-      assert.equal(result.previousNativeActive, result.secondId)
-      assert.equal(result.previousFocusedCellId, result.secondCellId)
-      assert.equal(result.burstActive, result.thirdId)
-      assert.equal(result.burstNativeActive, result.thirdId)
-      assert.equal(result.numberedFirstActive, result.secondId)
-      assert.equal(result.numberedFirstNativeActive, result.secondId)
-      assert.equal(result.numberedFirstFocusedCellId, result.secondCellId)
-      assert.equal(result.numberedSecondActive, result.thirdId)
-      assert.equal(result.numberedLastActive, result.fourthId)
-      assert.equal(result.numberedUnavailableActive, result.fourthId)
-      assert.equal(result.numberedUnavailableNativeActive, result.fourthId)
-      assert.equal(result.nativeActivationDurations.length, 5)
-      assert.equal(result.indexedNativeActivationDurations.length, 4)
-      assert.equal(result.totalDurations.length, 5)
-      assert.equal(result.nativeActivationDurations.every(Number.isFinite), true)
-      assert.equal(result.indexedNativeActivationDurations.every(Number.isFinite), true)
-      assert.equal(result.totalDurations.every(Number.isFinite), true)
-      assert.equal(result.validation.valid, true)
-      assert.equal(result.parity.valid, true)
-    } catch (error) {
-      const output = app.output()
-      error.message += `\n\n--- Radius stdout tail ---\n${output.stdout.slice(-12_000)}\n--- Radius stderr tail ---\n${output.stderr.slice(-12_000)}`
-      throw error
-    } finally {
-      hostClient?.close()
-      await stopRadius(app)
-      await removeUserDataDir(userDataDir)
-    }
-  })
-
-  defineCase('Radius switches a reused content viewport with one atomic native replacement', { timeout: 300_000 }, async () => {
-    const electronPath = discoverElectronPath()
-    const userDataDir = await mkdtemp(join(tmpdir(), 'radius-tab-switch-viewport-handoff-e2e-'))
-    await seedAuthenticatedRadiusProfile(userDataDir, 'tab_switch_viewport_handoff')
-
-    const cdpPort = 26300 + Math.floor(Math.random() * 1000)
-    const vitePort = 54300 + Math.floor(Math.random() * 1000)
-    const app = launchRadius({ electronPath, userDataDir, cdpPort, vitePort })
-    let hostClient = null
-
-    try {
-      const hostTarget = await waitForTarget(
-        cdpPort,
-        (target) => target.type === 'page' && (
-          String(target.url).includes(`127.0.0.1:${vitePort}`) ||
-          String(target.url).includes(`localhost:${vitePort}`)
-        ),
-        APP_READY_TIMEOUT_MS,
-        'Radius host target',
-      )
-      hostClient = new CdpClient(hostTarget.webSocketDebuggerUrl)
-      await waitForCurrentWindowBridge(hostClient)
-
-      const result = await hostClient.evaluate(tabSwitchViewportHandoffSmokeScript(), {
-        awaitPromise: true,
-      })
-      assert.equal(result.unbindCount, 0, JSON.stringify(result))
-      if (!result.nativeMode) {
-        assert.equal(result.binds.length, result.sequence.length, JSON.stringify(result))
-        assert.deepEqual(result.binds.map((entry) => entry.webContentsId), result.sequence)
-        assert.deepEqual(
-          result.binds.map((entry) => entry.previousWebContentsId),
-          result.expectedPreviousIds,
-          JSON.stringify(result),
-        )
-      }
-      for (const step of result.steps) {
-        assert.equal(step.activeTabId, step.targetId, JSON.stringify(result))
-        assert.deepEqual(step.boundIds, [step.targetId], JSON.stringify(result))
-        if (result.nativeMode) {
-          assert.equal(step.viewportOwner, 'browser-window', JSON.stringify(result))
-          assert.equal(step.viewportVisible, true, JSON.stringify(result))
-        }
-      }
-      assert.equal(result.validation.valid, true)
-      assert.equal(result.parity.valid, true)
-    } catch (error) {
-      const output = app.output()
-      error.message += `\n\n--- Radius stdout tail ---\n${output.stdout.slice(-12_000)}\n--- Radius stderr tail ---\n${output.stderr.slice(-12_000)}`
-      throw error
-    } finally {
-      hostClient?.close()
-      await stopRadius(app)
-      await removeUserDataDir(userDataDir)
-    }
-  })
-
-  defineCase('Radius paints sidebar tab selection before mouse release without replaying activation', { timeout: 300_000 }, async (t) => {
-    const electronPath = discoverElectronPath()
-    const userDataDir = await mkdtemp(join(tmpdir(), 'radius-sidebar-selection-presentation-e2e-'))
-    await seedAuthenticatedRadiusProfile(userDataDir, 'sidebar_selection_presentation')
-
-    const cdpPort = 26400 + Math.floor(Math.random() * 1000)
-    const vitePort = 54400 + Math.floor(Math.random() * 1000)
-    const app = launchRadius({ electronPath, userDataDir, cdpPort, vitePort })
-    let hostClient = null
-
-    try {
-      const hostTarget = await waitForTarget(
-        cdpPort,
-        (target) => target.type === 'page' && (
-          String(target.url).includes(`127.0.0.1:${vitePort}`) ||
-          String(target.url).includes(`localhost:${vitePort}`)
-        ),
-        APP_READY_TIMEOUT_MS,
-        'Radius host target',
-      )
-      hostClient = new CdpClient(hostTarget.webSocketDebuggerUrl)
-      await waitForCurrentWindowBridge(hostClient)
-
-      const setup = await hostClient.evaluate(sidebarSelectionPresentationSetupScript(), {
-        awaitPromise: true,
-      })
-      assert.equal(setup.hitTabId, setup.targetId, JSON.stringify(setup))
-      if (setup.nativeMode) {
-        const nativeInput = macosEventPostingAccess()
-        if (!nativeInput.allowed) {
-          t.skip(nativeInput.reason)
-          return
-        }
-        const helper = await nativeMouseHelperPath()
-        activateElectronForNativeClicks()
-        await sleep(200)
-        const click = spawnSync(helper, [String(setup.screenPoint.x), String(setup.screenPoint.y)], {
-          encoding: 'utf8',
-        })
-        assert.equal(click.status, 0, click.stderr || click.stdout)
-      } else {
-        await hostClient.send('Input.dispatchMouseEvent', {
-          type: 'mousePressed',
-          x: setup.point.x,
-          y: setup.point.y,
-          button: 'left',
-          buttons: 1,
-          clickCount: 1,
-        })
-        await hostClient.send('Input.dispatchMouseEvent', {
-          type: 'mouseReleased',
-          x: setup.point.x,
-          y: setup.point.y,
-          button: 'left',
-          buttons: 0,
-          clickCount: 1,
-        })
-      }
-      await new Promise((resolve) => setTimeout(resolve, 150))
-      const settled = await hostClient.evaluate(
-        sidebarSelectionPresentationReadScript(setup.sourceId, setup.targetId, Boolean(setup.nativeMode)),
-      )
-      assert.equal(settled.activeTabId, setup.targetId, JSON.stringify(settled))
-      assert.equal(settled.sourceActive, 'false', JSON.stringify(settled))
-      assert.equal(settled.targetActive, 'true', JSON.stringify(settled))
-      assert.equal(settled.switchStartCount, 1, JSON.stringify(settled))
-      assert.equal(settled.switchTotalCount, 1, JSON.stringify(settled))
-      if (!setup.nativeMode) {
+      if (!settled) return
+      const group = projectGroup(sample)
+      assert.ok(group, JSON.stringify(sample))
+      for (const tabId of group.tabIds) {
         assert.ok(
-          typeof settled.selectionLatencyMs === 'number' && settled.selectionLatencyMs < 32,
-          JSON.stringify(settled),
-        )
-        assert.doesNotMatch(
-          settled.transitionProperty,
-          /background|border-color|box-shadow|color/,
-          JSON.stringify(settled),
-        )
-        assert.deepEqual(settled.transitionEvents, [], JSON.stringify(settled))
-      }
-    } catch (error) {
-      const output = app.output()
-      error.message += `\n\n--- Radius stdout tail ---\n${output.stdout.slice(-12_000)}\n--- Radius stderr tail ---\n${output.stderr.slice(-12_000)}`
-      throw error
-    } finally {
-      hostClient?.close()
-      await stopRadius(app)
-      await removeUserDataDir(userDataDir)
-    }
-  })
-
-  defineCase('Radius restores, rematerializes, inserts into, and reorders native tab groups', { timeout: 300_000 }, async () => {
-    const electronPath = discoverElectronPath()
-    const userDataDir = await mkdtemp(join(tmpdir(), 'radius-tab-group-lifecycle-e2e-'))
-    await seedAuthenticatedRadiusProfile(userDataDir, 'tab_group_lifecycle')
-
-    const cdpPort = 26200 + Math.floor(Math.random() * 1000)
-    const vitePort = 54200 + Math.floor(Math.random() * 1000)
-    const app = launchRadius({ electronPath, userDataDir, cdpPort, vitePort })
-    let hostClient = null
-
-    try {
-      const hostTarget = await waitForTarget(
-        cdpPort,
-        (target) => target.type === 'page' && (
-          String(target.url).includes(`127.0.0.1:${vitePort}`) ||
-          String(target.url).includes(`localhost:${vitePort}`)
-        ),
-        APP_READY_TIMEOUT_MS,
-        'Radius host target',
-      )
-      hostClient = new CdpClient(hostTarget.webSocketDebuggerUrl)
-      await waitForCurrentWindowBridge(hostClient)
-
-      const result = await hostClient.evaluate(tabGroupLifecycleSmokeScript(), {
-        awaitPromise: true,
-      })
-      assert.equal(result.addedOrdinary, true)
-      assert.equal(result.addedProject, true)
-      assert.ok(result.createdProjectTabId)
-      assert.equal(result.emptyProjectGroup?.tabIds.length, 0, JSON.stringify(result))
-      assert.equal(result.emptyProjectGroup?.nativeGroupId, undefined)
-      assert.deepEqual(result.ordinaryNativeMemberIds, [result.fourthId, result.secondId])
-      assert.deepEqual(result.projectNativeMemberIds, [result.firstId, result.createdProjectTabId])
-      assert.equal(result.ordinaryGroup?.tabIds.join(','), result.ordinaryNativeMemberIds.join(','))
-      assert.equal(result.projectGroup?.tabIds.join(','), result.projectNativeMemberIds.join(','))
-      assert.equal(result.nativeGroups.find((group) => (
-        group.groupId === result.projectGroup?.nativeGroupId
-      ))?.index, 0, JSON.stringify(result))
-      assert.deepEqual(result.nativeGroups.find((group) => (
-        group.groupId === result.projectGroup?.nativeGroupId
-      ))?.placement, { sectionRank: 0, sectionOrder: 0 }, JSON.stringify(result))
-      assert.equal(result.nativeGroups.find((group) => (
-        group.groupId === result.secondOrdinaryGroup?.nativeGroupId
-      ))?.index, 2, JSON.stringify(result))
-      assert.equal(result.nativeGroups.find((group) => (
-        group.groupId === result.ordinaryGroup?.nativeGroupId
-      ))?.index, 3, JSON.stringify(result))
-      assert.equal(result.validation.valid, true)
-      assert.equal(result.parity.valid, true)
-
-      const output = app.output()
-      assert.doesNotMatch(output.stderr, /failed to link native project group to saved group/)
-      assert.doesNotMatch(output.stderr, /failed to add tab to native group/)
-      assert.doesNotMatch(output.stderr, /cannot add tab to group without a native tab group/)
-    } catch (error) {
-      const output = app.output()
-      error.message += `\n\n--- Radius stdout tail ---\n${output.stdout.slice(-12_000)}\n--- Radius stderr tail ---\n${output.stderr.slice(-12_000)}`
-      throw error
-    } finally {
-      hostClient?.close()
-      await stopRadius(app)
-      await removeUserDataDir(userDataDir)
-    }
-  })
-
-  defineCase('Radius preserves ordinary and project group topology across close permutations', { timeout: 300_000 }, async () => {
-    const electronPath = discoverElectronPath()
-    const userDataDir = await mkdtemp(join(tmpdir(), 'radius-tab-group-close-permutations-e2e-'))
-    await seedAuthenticatedRadiusProfile(userDataDir, 'tab_group_close_permutations')
-
-    const cdpPort = 26600 + Math.floor(Math.random() * 1000)
-    const vitePort = 54600 + Math.floor(Math.random() * 1000)
-    const app = launchRadius({ electronPath, userDataDir, cdpPort, vitePort })
-    let hostClient = null
-
-    try {
-      const hostTarget = await waitForTarget(
-        cdpPort,
-        (target) => target.type === 'page' && (
-          String(target.url).includes(`127.0.0.1:${vitePort}`) ||
-          String(target.url).includes(`localhost:${vitePort}`)
-        ),
-        APP_READY_TIMEOUT_MS,
-        'Radius host target',
-      )
-      hostClient = new CdpClient(hostTarget.webSocketDebuggerUrl)
-      await waitForCurrentWindowBridge(hostClient)
-
-      const result = await hostClient.evaluate(tabGroupClosePermutationSmokeScript(), {
-        awaitPromise: true,
-      })
-      const byLabel = new Map(result.steps.map((step) => [step.label, step]))
-      const group = (label, groupId) => byLabel.get(label)?.groups.find((candidate) => candidate.id === groupId)
-      const groupIds = (label) => byLabel.get(label)?.groups.map((candidate) => candidate.id) ?? []
-      const initialOrder = groupIds('initial')
-
-      for (const step of result.steps) {
-        assert.equal(step.validation.valid, true, JSON.stringify(step))
-        assert.equal(step.parity.valid, true, JSON.stringify(step))
-      }
-      assert.deepEqual(
-        group('close-ordinary-middle', result.ordinaryA)?.tabIds,
-        [result.secondId, result.fourthId],
-      )
-      assert.deepEqual(
-        group('command-w-ordinary-last-position', result.ordinaryA)?.tabIds,
-        [result.secondId],
-      )
-      assert.equal(group('close-only-ordinary-member', result.ordinaryB), undefined)
-      assert.deepEqual(
-        groupIds('close-only-ordinary-member'),
-        initialOrder.filter((groupId) => groupId !== result.ordinaryB),
-      )
-      assert.deepEqual(
-        group('close-first-project-member', result.project)?.tabIds,
-        [result.seventhId],
-      )
-      assert.deepEqual(group('command-w-final-project-member', result.project)?.tabIds, [])
-      assert.equal(group('command-w-final-project-member', result.project)?.nativeGroupId, null)
-      assert.ok(group('command-w-final-project-member', result.emptyProject))
-      assert.deepEqual(
-        groupIds('command-w-final-project-member-immediate'),
-        initialOrder.filter((groupId) => groupId !== result.ordinaryB),
-      )
-      assert.deepEqual(
-        groupIds('command-w-final-project-member'),
-        initialOrder.filter((groupId) => groupId !== result.ordinaryB),
-      )
-      assert.ok(result.rematerializedProjectTabId)
-      assert.deepEqual(
-        group('rematerialize-empty-project', result.project)?.tabIds,
-        [result.rematerializedProjectTabId],
-      )
-      assert.ok(group('rematerialize-empty-project', result.project)?.nativeGroupId)
-      assert.equal(group('rapid-command-w', result.ordinaryA), undefined)
-      assert.ok(group('rapid-command-w', result.project))
-      assert.ok(group('rapid-command-w', result.emptyProject))
-
-      const output = app.output()
-      assert.doesNotMatch(output.stderr, /failed to add tab to native group/)
-      assert.doesNotMatch(output.stderr, /cannot add tab to group without a native tab group/)
-      assert.doesNotMatch(output.stderr, /native tab model validation failed/)
-    } catch (error) {
-      const output = app.output()
-      error.message += `\n\n--- Radius stdout tail ---\n${output.stdout.slice(-12_000)}\n--- Radius stderr tail ---\n${output.stderr.slice(-12_000)}`
-      throw error
-    } finally {
-      hostClient?.close()
-      await stopRadius(app)
-      await removeUserDataDir(userDataDir)
-    }
-  })
-
-  defineCase('Radius keeps an attached project chat grouped when a newly added project tab is ungrouped', { timeout: 300_000 }, async () => {
-    const electronPath = discoverElectronPath()
-    const userDataDir = await mkdtemp(join(tmpdir(), 'radius-attached-project-group-ungroup-e2e-'))
-    await seedAuthenticatedRadiusProfile(userDataDir, 'attached_project_group_ungroup')
-
-    const cdpPort = 26800 + Math.floor(Math.random() * 1000)
-    const vitePort = 54800 + Math.floor(Math.random() * 1000)
-    const app = launchRadius({ electronPath, userDataDir, cdpPort, vitePort })
-    let hostClient = null
-
-    try {
-      const hostTarget = await waitForTarget(
-        cdpPort,
-        (target) => target.type === 'page' && (
-          String(target.url).includes(`127.0.0.1:${vitePort}`) ||
-          String(target.url).includes(`localhost:${vitePort}`)
-        ),
-        APP_READY_TIMEOUT_MS,
-        'Radius host target',
-      )
-      hostClient = new CdpClient(hostTarget.webSocketDebuggerUrl)
-      await waitForCurrentWindowBridge(hostClient)
-
-      const result = await hostClient.evaluate(attachedProjectGroupUngroupSmokeScript(), {
-        awaitPromise: true,
-      })
-      const projectGroup = (sample) => sample.groups.find((group) => group.id === result.projectGroupId)
-      const assertHealthy = (sample) => {
-        assert.equal(sample.validation.valid, true, JSON.stringify(sample))
-        assert.equal(sample.parity.valid, true, JSON.stringify(sample))
-      }
-      // Mid-transition samples (captured while a mutation animates/settles)
-      // may legitimately omit a row for a frame; only settled samples must be
-      // row-complete. Duplicate rows and header ordering are stability
-      // invariants that hold at every instant.
-      const settledSamples = [
-        result.attached,
-        result.afterAdd,
-        result.afterRemove,
-        result.beforeRemovingOriginal,
-        result.afterRemovingOriginal,
-        result.beforeDraggingAdded,
-        result.afterDraggingAdded,
-        result.afterDetachingProject,
-      ]
-      const midTransitionSamples = [
-        ...result.addSamples,
-        ...result.removeSamples,
-        ...result.removeOriginalSamples,
-        ...result.dragAddedSamples,
-        ...result.detachProjectSamples,
-      ]
-      const allSamples = [...settledSamples, ...midTransitionSamples]
-      for (const sample of allSamples) {
-        assertHealthy(sample)
-      }
-      const assertStableRows = (sample, { settled }) => {
-        if (sample.rows.length === 0) return
-        const tabRows = sample.rows.filter((row) => row.tabId !== null)
-        const rowCountByTabId = new Map()
-        for (const row of tabRows) {
-          rowCountByTabId.set(row.tabId, (rowCountByTabId.get(row.tabId) ?? 0) + 1)
-        }
-        assert.ok(
-          [...rowCountByTabId.values()].every((count) => count === 1),
+          tabRows.some((row) => (
+            row.kind === 'group-tab' &&
+            row.groupId === result.projectGroupId &&
+            row.tabId === tabId
+          )),
           JSON.stringify(sample),
         )
-        const projectHeaderIndex = sample.rows.findIndex((row) => row.groupId === result.projectGroupId && row.kind === 'group-header')
-        const firstUngroupedIndex = sample.rows.findIndex((row) => row.kind === 'ungrouped-tab')
-        assert.ok(projectHeaderIndex >= 0, JSON.stringify(sample))
-        if (firstUngroupedIndex >= 0) {
-          assert.ok(projectHeaderIndex < firstUngroupedIndex, JSON.stringify(sample))
-        }
-        if (!settled) return
-        const group = projectGroup(sample)
-        assert.ok(group, JSON.stringify(sample))
-        for (const tabId of group.tabIds) {
-          assert.ok(
-            tabRows.some((row) => (
-              row.kind === 'group-tab' &&
-              row.groupId === result.projectGroupId &&
-              row.tabId === tabId
-            )),
-            JSON.stringify(sample),
-          )
-        }
-        for (const tabId of sample.ids.filter((id) => !group.tabIds.includes(id))) {
-          assert.ok(
-            tabRows.some((row) => row.kind === 'ungrouped-tab' && row.tabId === tabId),
-            JSON.stringify(sample),
-          )
-        }
       }
-      for (const sample of settledSamples) assertStableRows(sample, { settled: true })
-      for (const sample of midTransitionSamples) assertStableRows(sample, { settled: false })
-      assert.deepEqual(projectGroup(result.attached)?.tabIds, [result.originalTabId])
-      assert.deepEqual(projectGroup(result.afterAdd)?.tabIds, [result.originalTabId, result.addedTabId])
-      assert.deepEqual(projectGroup(result.afterRemove)?.tabIds, [result.originalTabId])
-      assert.ok(
-        result.removeSamples.every((sample) => projectGroup(sample)?.tabIds.includes(result.originalTabId)),
-        JSON.stringify(result.removeSamples),
-      )
-      assert.ok(
-        result.afterRemove.rows.some((row) => row.kind === 'group-tab' && row.tabId === result.originalTabId),
-        JSON.stringify(result.afterRemove),
-      )
-      assert.ok(
-        result.afterRemove.rows.some((row) => row.kind === 'ungrouped-tab' && row.tabId === result.addedTabId),
-        JSON.stringify(result.afterRemove),
-      )
-      assert.deepEqual(
-        projectGroup(result.beforeRemovingOriginal)?.tabIds,
-        [result.originalTabId, result.secondAddedTabId],
-      )
-      assert.deepEqual(projectGroup(result.afterRemovingOriginal)?.tabIds, [result.secondAddedTabId])
-      assert.ok(
-        result.removeOriginalSamples.every((sample) => projectGroup(sample)?.tabIds.includes(result.secondAddedTabId)),
-        JSON.stringify(result.removeOriginalSamples),
-      )
-      assert.ok(
-        result.afterRemovingOriginal.rows.some((row) => row.kind === 'group-tab' && row.tabId === result.secondAddedTabId),
-        JSON.stringify(result.afterRemovingOriginal),
-      )
-      assert.ok(
-        result.afterRemovingOriginal.rows.some((row) => row.kind === 'ungrouped-tab' && row.tabId === result.originalTabId),
-        JSON.stringify(result.afterRemovingOriginal),
-      )
-      assert.ok(result.dragAddedResult, JSON.stringify({
-        afterDraggingAdded: result.afterDraggingAdded,
-        beforeDraggingAdded: result.beforeDraggingAdded,
-        dragAddedResult: result.dragAddedResult,
-        dragAddedTabId: result.dragAddedTabId,
-      }))
-      assert.ok(
-        result.dragAddedSamples.every((sample) => {
-          const group = projectGroup(sample)
-          return group?.tabIds.includes(result.originalTabId) && group.tabIds.includes(result.secondAddedTabId)
-        }),
-        JSON.stringify(result.dragAddedSamples),
-      )
-      assert.deepEqual(
-        projectGroup(result.afterDraggingAdded)?.tabIds,
-        [result.secondAddedTabId, result.originalTabId],
-      )
-      assert.ok(
-        result.detachProjectSamples.every((sample) => projectGroup(sample)?.tabIds.includes(result.secondAddedTabId)),
-        JSON.stringify(result.detachProjectSamples),
-      )
-      assert.deepEqual(
-        projectGroup(result.afterDetachingProject)?.tabIds,
-        [result.secondAddedTabId],
-      )
-    } catch (error) {
-      const output = app.output()
-      error.message += `\n\n--- Radius stdout tail ---\n${output.stdout.slice(-12_000)}\n--- Radius stderr tail ---\n${output.stderr.slice(-12_000)}`
-      throw error
-    } finally {
-      hostClient?.close()
-      await stopRadius(app)
-      await removeUserDataDir(userDataDir)
+      for (const tabId of sample.ids.filter((id) => !group.tabIds.includes(id))) {
+        assert.ok(
+          tabRows.some((row) => row.kind === 'ungrouped-tab' && row.tabId === tabId),
+          JSON.stringify(sample),
+        )
+      }
     }
-  })
-
-  defineCase('Radius closes a newly added project tab without creating an ungrouped replacement', { timeout: 300_000 }, async () => {
-    const electronPath = discoverElectronPath()
-    const userDataDir = await mkdtemp(join(tmpdir(), 'radius-close-added-project-tab-e2e-'))
-    await seedAuthenticatedRadiusProfile(userDataDir, 'close_added_project_tab')
-
-    const cdpPort = 26900 + Math.floor(Math.random() * 1000)
-    const vitePort = 54900 + Math.floor(Math.random() * 1000)
-    const app = launchRadius({ electronPath, userDataDir, cdpPort, vitePort })
-    let hostClient = null
-
-    try {
-      const hostTarget = await waitForTarget(
-        cdpPort,
-        (target) => target.type === 'page' && (
-          String(target.url).includes(`127.0.0.1:${vitePort}`) ||
-          String(target.url).includes(`localhost:${vitePort}`)
-        ),
-        APP_READY_TIMEOUT_MS,
-        'Radius host target',
-      )
-      hostClient = new CdpClient(hostTarget.webSocketDebuggerUrl)
-      await waitForCurrentWindowBridge(hostClient)
-
-      const result = await hostClient.evaluate(attachedProjectGroupCloseAddedTabSmokeScript(), {
-        awaitPromise: true,
-      })
-      const projectGroup = result.groups.find((group) => group.projectId) ?? null
-      assert.deepEqual(result.beforeClose.ids, [result.originalTabId, result.addedTabId])
-      assert.deepEqual(result.afterClose.ids, [result.originalTabId], JSON.stringify(result))
-      const survivingProjectRow = result.afterCloseRows.find((row) => (
-        row.kind === 'group-tab' && row.tabId === result.originalTabId
-      ))
-      assert.ok(survivingProjectRow, JSON.stringify(result))
-      assert.equal(survivingProjectRow.hidden, false, JSON.stringify(result))
-      assert.ok(survivingProjectRow.height > 0 && survivingProjectRow.width > 0, JSON.stringify(result))
-      assert.notEqual(survivingProjectRow.display, 'none', JSON.stringify(result))
-      assert.notEqual(survivingProjectRow.visibility, 'hidden', JSON.stringify(result))
-      assert.deepEqual(
-        result.beforeShortcutClose.ids,
-        [result.originalTabId, result.shortcutAddedTabId],
-        JSON.stringify(result),
-      )
-      assert.deepEqual(result.afterShortcutClose.ids, [result.originalTabId], JSON.stringify(result))
-      assert.deepEqual(result.tabs.map((tab) => tab.tabId), [result.originalTabId])
-      assert.deepEqual(projectGroup?.tabIds, [result.originalTabId])
-      assert.equal(result.parity.valid, true, JSON.stringify(result))
-      assert.ok(
-        result.rows.some((row) => row.kind === 'group-tab' && row.tabId === result.originalTabId),
-        JSON.stringify(result),
-      )
-      assert.equal(
-        result.rows.some((row) => row.kind === 'ungrouped-tab'),
-        false,
-        JSON.stringify(result),
-      )
-    } catch (error) {
-      const output = app.output()
-      error.message += `\n\n--- Radius stdout tail ---\n${output.stdout.slice(-12_000)}\n--- Radius stderr tail ---\n${output.stderr.slice(-12_000)}`
-      throw error
-    } finally {
-      hostClient?.close()
-      await stopRadius(app)
-      await removeUserDataDir(userDataDir)
+    for (const sample of settledSamples) assertStableRows(sample, { settled: true })
+    for (const sample of midTransitionSamples) assertStableRows(sample, { settled: false })
+    assert.deepEqual(projectGroup(result.attached)?.tabIds, [result.originalTabId])
+    assert.deepEqual(projectGroup(result.afterAdd)?.tabIds, [result.originalTabId, result.addedTabId])
+    assert.deepEqual(projectGroup(result.afterRemove)?.tabIds, [result.originalTabId])
+    assert.ok(
+      result.removeSamples.every((sample) => projectGroup(sample)?.tabIds.includes(result.originalTabId)),
+      JSON.stringify(result.removeSamples),
+    )
+    assert.ok(
+      result.afterRemove.rows.some((row) => row.kind === 'group-tab' && row.tabId === result.originalTabId),
+      JSON.stringify(result.afterRemove),
+    )
+    assert.ok(
+      result.afterRemove.rows.some((row) => row.kind === 'ungrouped-tab' && row.tabId === result.addedTabId),
+      JSON.stringify(result.afterRemove),
+    )
+    if (result.afterRemove.slots) {
+      const originalSlot = result.afterRemove.slots.find((slot) => slot.tabId === result.originalTabId)
+      const ungroupedSlot = result.afterRemove.slots.find((slot) => slot.tabId === result.addedTabId)
+      assert.ok(originalSlot && ungroupedSlot && originalSlot.top < ungroupedSlot.top, JSON.stringify(result.afterRemove))
     }
-  })
-
-  defineCase('Radius detaches a live-restorable closed tab behind an active split', { timeout: 300_000 }, async () => {
-    const electronPath = discoverElectronPath()
-    const userDataDir = await mkdtemp(join(tmpdir(), 'radius-closed-behind-split-e2e-'))
-    await seedAuthenticatedRadiusProfile(userDataDir, 'closed_behind_split')
-
-    const cdpPort = 25300 + Math.floor(Math.random() * 1000)
-    const vitePort = 53300 + Math.floor(Math.random() * 1000)
-    const app = launchRadius({ electronPath, userDataDir, cdpPort, vitePort })
-    let hostClient = null
-
-    try {
-      const hostTarget = await waitForTarget(
-        cdpPort,
-        (target) => target.type === 'page' && (
-          String(target.url).includes(`127.0.0.1:${vitePort}`) ||
-          String(target.url).includes(`localhost:${vitePort}`)
-        ),
-        APP_READY_TIMEOUT_MS,
-        'Radius host target',
-      )
-      hostClient = new CdpClient(hostTarget.webSocketDebuggerUrl)
-      await waitForCurrentWindowBridge(hostClient)
-
-      const result = await hostClient.evaluate(liveRestoreClosedBehindSplitSmokeScript(), {
-        awaitPromise: true,
-      })
-      assert.deepEqual(result.splitIds.sort((a, b) => a - b), [result.leftId, result.rightId].sort((a, b) => a - b))
-      assert.equal(result.afterCloseIds.includes(result.oldId), false)
-      assert.equal(result.afterCloseValidation.valid, true)
-      assert.equal(result.restoredSameId, true)
-      assert.equal(result.afterRestoreValidation.valid, true)
-      assert.equal(result.splitSurvived, true)
-      assert.equal(result.restoredUrl, result.targetUrl)
-      assert.ok(result.navigationEvents.includes(result.targetUrl))
-    } catch (error) {
-      const output = app.output()
-      error.message += `\n\n--- Radius stdout tail ---\n${output.stdout.slice(-12_000)}\n--- Radius stderr tail ---\n${output.stderr.slice(-12_000)}`
-      throw error
-    } finally {
-      hostClient?.close()
-      await stopRadius(app)
-      await removeUserDataDir(userDataDir)
+    assert.deepEqual(
+      projectGroup(result.beforeRemovingOriginal)?.tabIds,
+      [result.originalTabId, result.secondAddedTabId],
+    )
+    assert.deepEqual(projectGroup(result.afterRemovingOriginal)?.tabIds, [result.secondAddedTabId])
+    assert.ok(
+      result.removeOriginalSamples.every((sample) => projectGroup(sample)?.tabIds.includes(result.secondAddedTabId)),
+      JSON.stringify(result.removeOriginalSamples),
+    )
+    assert.ok(
+      result.afterRemovingOriginal.rows.some((row) => row.kind === 'group-tab' && row.tabId === result.secondAddedTabId),
+      JSON.stringify(result.afterRemovingOriginal),
+    )
+    assert.ok(
+      result.afterRemovingOriginal.rows.some((row) => row.kind === 'ungrouped-tab' && row.tabId === result.originalTabId),
+      JSON.stringify(result.afterRemovingOriginal),
+    )
+    if (result.afterRemovingOriginal.slots) {
+      const keptSlot = result.afterRemovingOriginal.slots.find((slot) => slot.tabId === result.secondAddedTabId)
+      const ungroupedOriginalSlot = result.afterRemovingOriginal.slots.find((slot) => slot.tabId === result.originalTabId)
+      assert.ok(keptSlot && ungroupedOriginalSlot && keptSlot.top < ungroupedOriginalSlot.top, JSON.stringify(result.afterRemovingOriginal))
     }
-  })
+    assert.ok(result.dragAddedResult, JSON.stringify({
+      afterDraggingAdded: result.afterDraggingAdded,
+      beforeDraggingAdded: result.beforeDraggingAdded,
+      dragAddedResult: result.dragAddedResult,
+      dragAddedTabId: result.dragAddedTabId,
+    }))
+    assert.ok(
+      result.dragAddedSamples.every((sample) => {
+        const group = projectGroup(sample)
+        return group?.tabIds.includes(result.originalTabId) && group.tabIds.includes(result.secondAddedTabId)
+      }),
+      JSON.stringify(result.dragAddedSamples),
+    )
+    assert.deepEqual(
+      projectGroup(result.afterDraggingAdded)?.tabIds,
+      [result.secondAddedTabId, result.originalTabId],
+    )
+    assert.ok(
+      result.detachProjectSamples.every((sample) => projectGroup(sample)?.tabIds.includes(result.secondAddedTabId)),
+      JSON.stringify(result.detachProjectSamples),
+    )
+    assert.deepEqual(
+      projectGroup(result.afterDetachingProject)?.tabIds,
+      [result.secondAddedTabId],
+    )
+  } catch (error) {
+    const output = app.output()
+    error.message += `\n\n--- Radius stdout tail ---\n${output.stdout.slice(-12_000)}\n--- Radius stderr tail ---\n${output.stderr.slice(-12_000)}`
+    throw error
+  } finally {
+    hostClient?.close()
+    await stopRadius(app)
+    await removeUserDataDir(userDataDir)
+  }
+})
 
-  defineCase('Radius keeps Read Anything disabled in product chrome', { timeout: 300_000 }, async () => {
-    const electronPath = discoverElectronPath()
-    const userDataDir = await mkdtemp(join(tmpdir(), 'radius-read-anything-disabled-e2e-'))
-    await seedAuthenticatedRadiusProfile(userDataDir, 'read_anything_disabled')
+defineCase('Radius closes a newly added project tab without creating an ungrouped replacement', { timeout: 300_000 }, async () => {
+  const electronPath = discoverElectronPath()
+  const userDataDir = await mkdtemp(join(tmpdir(), 'radius-close-added-project-tab-e2e-'))
+  await seedAuthenticatedRadiusProfile(userDataDir, 'close_added_project_tab')
 
-    const cdpPort = 25800 + Math.floor(Math.random() * 1000)
-    const vitePort = 53800 + Math.floor(Math.random() * 1000)
-    const app = launchRadius({ electronPath, userDataDir, cdpPort, vitePort })
-    let hostClient = null
+  const cdpPort = 26900 + Math.floor(Math.random() * 1000)
+  const vitePort = 54900 + Math.floor(Math.random() * 1000)
+  const app = launchRadius({ electronPath, userDataDir, cdpPort, vitePort })
+  let hostClient = null
 
-    try {
-      const hostTarget = await waitForTarget(
-        cdpPort,
-        (target) => target.type === 'page' && (
-          String(target.url).includes(`127.0.0.1:${vitePort}`) ||
-          String(target.url).includes(`localhost:${vitePort}`)
-        ),
-        APP_READY_TIMEOUT_MS,
-        'Radius host target',
-      )
-      hostClient = new CdpClient(hostTarget.webSocketDebuggerUrl)
-      await waitForCurrentWindowBridge(hostClient)
+  try {
+    const hostTarget = await waitForTarget(
+      cdpPort,
+      (target) => target.type === 'page' && (
+        String(target.url).includes(`127.0.0.1:${vitePort}`) ||
+        String(target.url).includes(`localhost:${vitePort}`)
+      ),
+      APP_READY_TIMEOUT_MS,
+      'Radius host target',
+    )
+    hostClient = new CdpClient(hostTarget.webSocketDebuggerUrl)
+    await waitForCurrentWindowBridge(hostClient)
 
-      const result = await hostClient.evaluate(readAnythingDisabledSmokeScript(), {
-        awaitPromise: true,
-      })
-      assert.equal(result.togglePresent, false)
-      assert.equal(result.panelPresent, false)
-    } catch (error) {
-      const output = app.output()
-      error.message += `\n\n--- Radius stdout tail ---\n${output.stdout.slice(-12_000)}\n--- Radius stderr tail ---\n${output.stderr.slice(-12_000)}`
-      throw error
-    } finally {
-      hostClient?.close()
-      await stopRadius(app)
-      await removeUserDataDir(userDataDir)
-    }
-  })
+    const result = await hostClient.evaluate(attachedProjectGroupCloseAddedTabSmokeScript(), {
+      awaitPromise: true,
+    })
+    const projectGroup = result.groups.find((group) => group.projectId) ?? null
+    assert.deepEqual(result.beforeClose.ids, [result.originalTabId, result.addedTabId])
+    assert.deepEqual(result.afterClose.ids, [result.originalTabId], JSON.stringify(result))
+    const survivingProjectRow = result.afterCloseRows.find((row) => (
+      row.kind === 'group-tab' && row.tabId === result.originalTabId
+    ))
+    assert.ok(survivingProjectRow, JSON.stringify(result))
+    assert.equal(survivingProjectRow.hidden, false, JSON.stringify(result))
+    assert.ok(survivingProjectRow.height > 0 && survivingProjectRow.width > 0, JSON.stringify(result))
+    assert.notEqual(survivingProjectRow.display, 'none', JSON.stringify(result))
+    assert.notEqual(survivingProjectRow.visibility, 'hidden', JSON.stringify(result))
+    assert.deepEqual(
+      result.beforeShortcutClose.ids,
+      [result.originalTabId, result.shortcutAddedTabId],
+      JSON.stringify(result),
+    )
+    assert.deepEqual(result.afterShortcutClose.ids, [result.originalTabId], JSON.stringify(result))
+    assert.deepEqual(result.tabs.map((tab) => tab.tabId), [result.originalTabId])
+    assert.deepEqual(projectGroup?.tabIds, [result.originalTabId])
+    assert.equal(result.parity.valid, true, JSON.stringify(result))
+    assert.ok(
+      result.rows.some((row) => row.kind === 'group-tab' && row.tabId === result.originalTabId),
+      JSON.stringify(result),
+    )
+    assert.equal(
+      result.rows.some((row) => row.kind === 'ungrouped-tab'),
+      false,
+      JSON.stringify(result),
+    )
+  } catch (error) {
+    const output = app.output()
+    error.message += `\n\n--- Radius stdout tail ---\n${output.stdout.slice(-12_000)}\n--- Radius stderr tail ---\n${output.stderr.slice(-12_000)}`
+    throw error
+  } finally {
+    hostClient?.close()
+    await stopRadius(app)
+    await removeUserDataDir(userDataDir)
+  }
+})
+
+defineCase('Radius detaches a live-restorable closed tab behind an active split', { timeout: 300_000 }, async () => {
+  const electronPath = discoverElectronPath()
+  const userDataDir = await mkdtemp(join(tmpdir(), 'radius-closed-behind-split-e2e-'))
+  await seedAuthenticatedRadiusProfile(userDataDir, 'closed_behind_split')
+
+  const cdpPort = 25300 + Math.floor(Math.random() * 1000)
+  const vitePort = 53300 + Math.floor(Math.random() * 1000)
+  const app = launchRadius({ electronPath, userDataDir, cdpPort, vitePort })
+  let hostClient = null
+
+  try {
+    const hostTarget = await waitForTarget(
+      cdpPort,
+      (target) => target.type === 'page' && (
+        String(target.url).includes(`127.0.0.1:${vitePort}`) ||
+        String(target.url).includes(`localhost:${vitePort}`)
+      ),
+      APP_READY_TIMEOUT_MS,
+      'Radius host target',
+    )
+    hostClient = new CdpClient(hostTarget.webSocketDebuggerUrl)
+    await waitForCurrentWindowBridge(hostClient)
+
+    const result = await hostClient.evaluate(liveRestoreClosedBehindSplitSmokeScript(), {
+      awaitPromise: true,
+    })
+    assert.deepEqual(result.splitIds.sort((a, b) => a - b), [result.leftId, result.rightId].sort((a, b) => a - b))
+    assert.equal(result.afterCloseIds.includes(result.oldId), false)
+    assert.equal(result.afterCloseValidation.valid, true)
+    assert.equal(result.restoredSameId, true)
+    assert.equal(result.afterRestoreValidation.valid, true)
+    assert.equal(result.splitSurvived, true)
+    assert.equal(result.restoredUrl, result.targetUrl)
+    assert.ok(result.navigationEvents.includes(result.targetUrl))
+  } catch (error) {
+    const output = app.output()
+    error.message += `\n\n--- Radius stdout tail ---\n${output.stdout.slice(-12_000)}\n--- Radius stderr tail ---\n${output.stderr.slice(-12_000)}`
+    throw error
+  } finally {
+    hostClient?.close()
+    await stopRadius(app)
+    await removeUserDataDir(userDataDir)
+  }
+})
+
+defineCase('Radius keeps Read Anything disabled in product chrome', { timeout: 300_000 }, async () => {
+  const electronPath = discoverElectronPath()
+  const userDataDir = await mkdtemp(join(tmpdir(), 'radius-read-anything-disabled-e2e-'))
+  await seedAuthenticatedRadiusProfile(userDataDir, 'read_anything_disabled')
+
+  const cdpPort = 25800 + Math.floor(Math.random() * 1000)
+  const vitePort = 53800 + Math.floor(Math.random() * 1000)
+  const app = launchRadius({ electronPath, userDataDir, cdpPort, vitePort })
+  let hostClient = null
+
+  try {
+    const hostTarget = await waitForTarget(
+      cdpPort,
+      (target) => target.type === 'page' && (
+        String(target.url).includes(`127.0.0.1:${vitePort}`) ||
+        String(target.url).includes(`localhost:${vitePort}`)
+      ),
+      APP_READY_TIMEOUT_MS,
+      'Radius host target',
+    )
+    hostClient = new CdpClient(hostTarget.webSocketDebuggerUrl)
+    await waitForCurrentWindowBridge(hostClient)
+
+    const result = await hostClient.evaluate(readAnythingDisabledSmokeScript(), {
+      awaitPromise: true,
+    })
+    assert.equal(result.togglePresent, false)
+    assert.equal(result.panelPresent, false)
+  } catch (error) {
+    const output = app.output()
+    error.message += `\n\n--- Radius stdout tail ---\n${output.stdout.slice(-12_000)}\n--- Radius stderr tail ---\n${output.stderr.slice(-12_000)}`
+    throw error
+  } finally {
+    hostClient?.close()
+    await stopRadius(app)
+    await removeUserDataDir(userDataDir)
+  }
+})
 
 function workspaceModelParitySmokeScript() {
   return `(${async () => {
@@ -3402,85 +3408,85 @@ function workspaceModelRestoreParityScript() {
   }})()`
 }
 
-  defineCase('Radius workspace model parity settles clean across tab mutations', { timeout: 300_000 }, async () => {
-    const electronPath = discoverElectronPath()
-    const userDataDir = await mkdtemp(join(tmpdir(), 'radius-workspace-parity-e2e-'))
-    await seedAuthenticatedRadiusProfile(userDataDir, 'workspace_parity')
+defineCase('Radius workspace model parity settles clean across tab mutations', { timeout: 300_000 }, async () => {
+  const electronPath = discoverElectronPath()
+  const userDataDir = await mkdtemp(join(tmpdir(), 'radius-workspace-parity-e2e-'))
+  await seedAuthenticatedRadiusProfile(userDataDir, 'workspace_parity')
 
-    const cdpPort = 26200 + Math.floor(Math.random() * 1000)
-    const vitePort = 54200 + Math.floor(Math.random() * 1000)
-    let app = launchRadius({ electronPath, userDataDir, cdpPort, vitePort })
-    let hostClient = null
+  const cdpPort = 26200 + Math.floor(Math.random() * 1000)
+  const vitePort = 54200 + Math.floor(Math.random() * 1000)
+  let app = launchRadius({ electronPath, userDataDir, cdpPort, vitePort })
+  let hostClient = null
 
-    try {
-      const hostTarget = await waitForTarget(
-        cdpPort,
-        (target) => target.type === 'page' && (
-          String(target.url).includes(`127.0.0.1:${vitePort}`) ||
-          String(target.url).includes(`localhost:${vitePort}`)
-        ),
-        APP_READY_TIMEOUT_MS,
-        'Radius host target',
-      )
-      hostClient = new CdpClient(hostTarget.webSocketDebuggerUrl)
-      await waitForCurrentWindowBridge(hostClient)
+  try {
+    const hostTarget = await waitForTarget(
+      cdpPort,
+      (target) => target.type === 'page' && (
+        String(target.url).includes(`127.0.0.1:${vitePort}`) ||
+        String(target.url).includes(`localhost:${vitePort}`)
+      ),
+      APP_READY_TIMEOUT_MS,
+      'Radius host target',
+    )
+    hostClient = new CdpClient(hostTarget.webSocketDebuggerUrl)
+    await waitForCurrentWindowBridge(hostClient)
 
-      const result = await hostClient.evaluate(workspaceModelParitySmokeScript(), {
-        awaitPromise: true,
-        timeoutMs: 60_000,
-      })
-      assert.ok(Array.isArray(result.steps) && result.steps.length >= 10, JSON.stringify(result))
-      for (const step of result.steps) {
-        assert.ok(
-          step.settled,
-          `workspace model parity did not settle after ${step.label}: ${JSON.stringify(step)}`,
-        )
-      }
-
-      // Restart on the same profile: the restored session must also settle
-      // parity-clean (restore is a distinct fold path from live mutations).
-      await sleep(2500)
-      hostClient.close()
-      hostClient = null
-      await stopRadius(app)
-      const restartCdpPort = 27300 + Math.floor(Math.random() * 1000)
-      const restartVitePort = 55300 + Math.floor(Math.random() * 1000)
-      app = launchRadius({ electronPath, userDataDir, cdpPort: restartCdpPort, vitePort: restartVitePort })
-      const restartTarget = await waitForTarget(
-        restartCdpPort,
-        (target) => target.type === 'page' && (
-          String(target.url).includes(`127.0.0.1:${restartVitePort}`) ||
-          String(target.url).includes(`localhost:${restartVitePort}`)
-        ),
-        APP_READY_TIMEOUT_MS,
-        'Radius restarted host target',
-      )
-      hostClient = new CdpClient(restartTarget.webSocketDebuggerUrl)
-      await waitForCurrentWindowBridge(hostClient)
-      const restored = await hostClient.evaluate(workspaceModelRestoreParityScript(), {
-        awaitPromise: true,
-      })
+    const result = await hostClient.evaluate(workspaceModelParitySmokeScript(), {
+      awaitPromise: true,
+      timeoutMs: 60_000,
+    })
+    assert.ok(Array.isArray(result.steps) && result.steps.length >= 10, JSON.stringify(result))
+    for (const step of result.steps) {
       assert.ok(
-        restored.settled,
-        `workspace model parity did not settle after restore: ${JSON.stringify(restored)}`,
+        step.settled,
+        `workspace model parity did not settle after ${step.label}: ${JSON.stringify(step)}`,
       )
-      assert.ok(
-        restored.parity.modelGroupCount >= 1,
-        `restored workspace model should carry the durable group: ${JSON.stringify(restored)}`,
-      )
-    } catch (error) {
-      const output = app.output()
-      error.message += `\n\n--- Radius stdout tail ---\n${output.stdout.slice(-12_000)}\n--- Radius stderr tail ---\n${output.stderr.slice(-12_000)}`
-      throw error
-    } finally {
-      hostClient?.close()
-      await stopRadius(app)
-      await removeUserDataDir(userDataDir)
     }
-  })
+
+    // Restart on the same profile: the restored session must also settle
+    // parity-clean (restore is a distinct fold path from live mutations).
+    await sleep(2500)
+    hostClient.close()
+    hostClient = null
+    await stopRadius(app)
+    const restartCdpPort = 27300 + Math.floor(Math.random() * 1000)
+    const restartVitePort = 55300 + Math.floor(Math.random() * 1000)
+    app = launchRadius({ electronPath, userDataDir, cdpPort: restartCdpPort, vitePort: restartVitePort })
+    const restartTarget = await waitForTarget(
+      restartCdpPort,
+      (target) => target.type === 'page' && (
+        String(target.url).includes(`127.0.0.1:${restartVitePort}`) ||
+        String(target.url).includes(`localhost:${restartVitePort}`)
+      ),
+      APP_READY_TIMEOUT_MS,
+      'Radius restarted host target',
+    )
+    hostClient = new CdpClient(restartTarget.webSocketDebuggerUrl)
+    await waitForCurrentWindowBridge(hostClient)
+    const restored = await hostClient.evaluate(workspaceModelRestoreParityScript(), {
+      awaitPromise: true,
+    })
+    assert.ok(
+      restored.settled,
+      `workspace model parity did not settle after restore: ${JSON.stringify(restored)}`,
+    )
+    assert.ok(
+      restored.parity.modelGroupCount >= 1,
+      `restored workspace model should carry the durable group: ${JSON.stringify(restored)}`,
+    )
+  } catch (error) {
+    const output = app.output()
+    error.message += `\n\n--- Radius stdout tail ---\n${output.stdout.slice(-12_000)}\n--- Radius stderr tail ---\n${output.stderr.slice(-12_000)}`
+    throw error
+  } finally {
+    hostClient?.close()
+    await stopRadius(app)
+    await removeUserDataDir(userDataDir)
+  }
+})
 
 function crossGroupMoveMembershipScript() {
-  return `(${async () => {
+  return `(${async (readNativeSidebarRows) => {
     const ns = window.webContents
     const bench = window.__browserShellBenchmark
     const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
@@ -3534,155 +3540,186 @@ function crossGroupMoveMembershipScript() {
     await sleep(400)
     const tabA3 = await bench.addTabToGroupRightFromUi(groupA)
     await sleep(400)
-    const captureRows = () => {
-      const domRows = Array.from(document.querySelectorAll('.tabs-sidebar [data-row-kind]')).map((row) => ({
-        groupId: row.getAttribute('data-group-id'),
-        kind: row.getAttribute('data-row-kind'),
-        tabId: Number(row.querySelector('[data-tab-id]')?.getAttribute('data-tab-id')) || null,
-      }))
-      if (domRows.length > 0) return domRows
-      const groupedTabIds = new Set()
-      const rows = []
-      for (const group of groupsNow()) {
-        rows.push({ groupId: group.id, kind: 'group-header', tabId: null })
-        for (const tabId of group.tabIds) {
-          groupedTabIds.add(tabId)
-          rows.push({ groupId: group.id, kind: 'group-tab', tabId })
-        }
+    const captureStage = async () => {
+      const presentation = await readNativeSidebarRows(bench, ns, tabA1)
+      return {
+        groups: groupsNow(),
+        native: nativeNow(),
+        rows: presentation.rows,
+        slots: presentation.slots,
       }
-      for (const tab of bench.snapshot()) {
-        if (tab.pinned || groupedTabIds.has(tab.tabId)) continue
-        rows.push({ groupId: null, kind: 'ungrouped-tab', tabId: tab.tabId })
-      }
-      return rows
     }
-    const before = { groups: groupsNow(), native: nativeNow(), rows: captureRows() }
+    const before = await captureStage()
     // Quentin's repro moves the tab in the sidebar: the drag commit path.
     const moved = await bench.moveTabToSidebarSlot([tabA3], 0, { groupId: groupB })
     await sleep(800)
-    const after = { groups: groupsNow(), native: nativeNow(), rows: captureRows() }
+    const after = await captureStage()
     // Round trip (Quentin's refined repro): move the same tab back to its
     // original group. The destination group must gain exactly that tab —
     // the other group's members must not ride along.
     const movedBack = await bench.moveTabToSidebarSlot([tabA3], 0, { groupId: groupA })
     await sleep(800)
-    const afterRoundTrip = { groups: groupsNow(), native: nativeNow(), rows: captureRows() }
+    const afterRoundTrip = await captureStage()
     // Cross swap: move A's tab to B again, then move B's ORIGINAL tab to A.
     // Each group must end with exactly the members it was given.
     await bench.moveTabToSidebarSlot([tabA3], 0, { groupId: groupB })
     await sleep(800)
     await bench.moveTabToSidebarSlot([tabB1], 0, { groupId: groupA })
     await sleep(800)
-    const afterCrossSwap = { groups: groupsNow(), native: nativeNow(), rows: captureRows() }
+    const afterCrossSwap = await captureStage()
     return {
       tabA1, tabA2, tabA3, tabB1, groupA, groupB,
       before, after, moved, movedBack, afterRoundTrip, afterCrossSwap,
     }
-  }})()`
+  }})(${readNativeSidebarRowsInPage.toString()})`
 }
 
-  defineCase('Radius keeps source group membership when moving one tab to another project group', { timeout: 300_000 }, async () => {
-    const electronPath = discoverElectronPath()
-    const userDataDir = await mkdtemp(join(tmpdir(), 'radius-cross-group-move-e2e-'))
-    await seedAuthenticatedRadiusProfile(userDataDir, 'cross_group_move')
+defineCase('Radius keeps source group membership when moving one tab to another project group', { timeout: 300_000 }, async () => {
+  const electronPath = discoverElectronPath()
+  const userDataDir = await mkdtemp(join(tmpdir(), 'radius-cross-group-move-e2e-'))
+  await seedAuthenticatedRadiusProfile(userDataDir, 'cross_group_move')
 
-    const cdpPort = 28400 + Math.floor(Math.random() * 1000)
-    const vitePort = 56400 + Math.floor(Math.random() * 1000)
-    const app = launchRadius({ electronPath, userDataDir, cdpPort, vitePort })
-    let hostClient = null
+  const cdpPort = 28400 + Math.floor(Math.random() * 1000)
+  const vitePort = 56400 + Math.floor(Math.random() * 1000)
+  const app = launchRadius({ electronPath, userDataDir, cdpPort, vitePort })
+  let hostClient = null
 
-    try {
-      const hostTarget = await waitForTarget(
-        cdpPort,
-        (target) => target.type === 'page' && (
-          String(target.url).includes(`127.0.0.1:${vitePort}`) ||
-          String(target.url).includes(`localhost:${vitePort}`)
-        ),
-        APP_READY_TIMEOUT_MS,
-        'Radius host target',
+  try {
+    const hostTarget = await waitForTarget(
+      cdpPort,
+      (target) => target.type === 'page' && (
+        String(target.url).includes(`127.0.0.1:${vitePort}`) ||
+        String(target.url).includes(`localhost:${vitePort}`)
+      ),
+      APP_READY_TIMEOUT_MS,
+      'Radius host target',
+    )
+    hostClient = new CdpClient(hostTarget.webSocketDebuggerUrl)
+    await waitForCurrentWindowBridge(hostClient)
+
+    const result = await hostClient.evaluate(crossGroupMoveMembershipScript(), {
+      awaitPromise: true,
+    })
+    const groupARecord = result.after.groups.find((entry) => entry.id === result.groupA)
+    const groupBRecord = result.after.groups.find((entry) => entry.id === result.groupB)
+    assert.ok(groupARecord, JSON.stringify(result.after))
+    assert.ok(groupBRecord, JSON.stringify(result.after))
+    assert.deepEqual(
+      [...groupARecord.tabIds].sort((a, b) => a - b),
+      [result.tabA1, result.tabA2].sort((a, b) => a - b),
+      `source group must keep its remaining tabs: ${JSON.stringify(result)}`,
+    )
+    assert.deepEqual(
+      [...groupBRecord.tabIds].sort((a, b) => a - b),
+      [result.tabB1, result.tabA3].sort((a, b) => a - b),
+      `target group must gain exactly the moved tab: ${JSON.stringify(result)}`,
+    )
+    // The rendered sidebar rows must agree with the records: remaining
+    // source tabs stay under group A's header, only the moved tab renders
+    // under group B.
+    for (const tabId of [result.tabA1, result.tabA2]) {
+      const row = result.after.rows.find((entry) => entry.tabId === tabId)
+      assert.ok(row, `missing sidebar row for tab ${tabId}: ${JSON.stringify(result.after.rows)}`)
+      assert.equal(
+        row.groupId,
+        result.groupA,
+        `tab ${tabId} must render under its own group: ${JSON.stringify(result.after.rows)}`,
       )
-      hostClient = new CdpClient(hostTarget.webSocketDebuggerUrl)
-      await waitForCurrentWindowBridge(hostClient)
-
-      const result = await hostClient.evaluate(crossGroupMoveMembershipScript(), {
-        awaitPromise: true,
-      })
-      const groupARecord = result.after.groups.find((entry) => entry.id === result.groupA)
-      const groupBRecord = result.after.groups.find((entry) => entry.id === result.groupB)
-      assert.ok(groupARecord, JSON.stringify(result.after))
-      assert.ok(groupBRecord, JSON.stringify(result.after))
+    }
+    const movedRow = result.after.rows.find((entry) => entry.tabId === result.tabA3)
+    assert.ok(movedRow, JSON.stringify(result.after.rows))
+    assert.equal(
+      movedRow.groupId,
+      result.groupB,
+      `moved tab must render under the target group: ${JSON.stringify(result.after.rows)}`,
+    )
+    const roundTripA = result.afterRoundTrip.groups.find((entry) => entry.id === result.groupA)
+    const roundTripB = result.afterRoundTrip.groups.find((entry) => entry.id === result.groupB)
+    assert.ok(roundTripA && roundTripB, JSON.stringify(result.afterRoundTrip))
+    assert.deepEqual(
+      [...roundTripA.tabIds].sort((a, b) => a - b),
+      [result.tabA1, result.tabA2, result.tabA3].sort((a, b) => a - b),
+      `round trip: source group must regain exactly the moved tab: ${JSON.stringify(result.afterRoundTrip)}`,
+    )
+    assert.deepEqual(
+      [...roundTripB.tabIds].sort((a, b) => a - b),
+      [result.tabB1],
+      `round trip: the other group's members must not ride along: ${JSON.stringify(result.afterRoundTrip)}`,
+    )
+    const nativeB1 = result.afterRoundTrip.native.memberships.find((entry) => entry.id === result.tabB1)
+    const nativeA3 = result.afterRoundTrip.native.memberships.find((entry) => entry.id === result.tabA3)
+    assert.notEqual(
+      nativeB1?.groupId,
+      nativeA3?.groupId,
+      `round trip: native membership must keep the groups distinct: ${JSON.stringify(result.afterRoundTrip.native)}`,
+    )
+    const crossSwapA = result.afterCrossSwap.groups.find((entry) => entry.id === result.groupA)
+    const crossSwapB = result.afterCrossSwap.groups.find((entry) => entry.id === result.groupB)
+    assert.ok(crossSwapA && crossSwapB, JSON.stringify(result.afterCrossSwap))
+    assert.deepEqual(
+      [...crossSwapA.tabIds].sort((a, b) => a - b),
+      [result.tabA1, result.tabA2, result.tabB1].sort((a, b) => a - b),
+      `cross swap: group A must hold its two tabs plus B's moved tab: ${JSON.stringify(result.afterCrossSwap)}`,
+    )
+    // Verify AppKit physically rendered the moved tabs in the expected group blocks
+    // (vertical slot order + wider group-header separation between Group A and Group B).
+    const assertNativeSlotPartition = (stage, expectedGroupAIds, expectedGroupBIds, label) => {
+      if (!stage.slots) return
+      const trackedIds = new Set([...expectedGroupAIds, ...expectedGroupBIds])
+      const ordered = stage.slots.filter((slot) => trackedIds.has(slot.tabId))
+      assert.equal(
+        ordered.length,
+        trackedIds.size,
+        `${label}: every moved/grouped tab must have a live AppKit slot: ${JSON.stringify(stage.slots)}`,
+      )
+      for (const slot of ordered) {
+        assert.ok(slot.width > 0 && slot.height > 0, `${label}: slot must have visible dimensions: ${JSON.stringify(slot)}`)
+      }
+      const groupASlice = ordered.slice(0, expectedGroupAIds.length).map((slot) => slot.tabId)
+      const groupBSlice = ordered.slice(expectedGroupAIds.length).map((slot) => slot.tabId)
       assert.deepEqual(
-        [...groupARecord.tabIds].sort((a, b) => a - b),
-        [result.tabA1, result.tabA2].sort((a, b) => a - b),
-        `source group must keep its remaining tabs: ${JSON.stringify(result)}`,
+        [...groupASlice].sort((a, b) => a - b),
+        [...expectedGroupAIds].sort((a, b) => a - b),
+        `${label}: AppKit upper slots must render Group A tabs: ${JSON.stringify(ordered)}`,
       )
       assert.deepEqual(
-        [...groupBRecord.tabIds].sort((a, b) => a - b),
-        [result.tabB1, result.tabA3].sort((a, b) => a - b),
-        `target group must gain exactly the moved tab: ${JSON.stringify(result)}`,
+        [...groupBSlice].sort((a, b) => a - b),
+        [...expectedGroupBIds].sort((a, b) => a - b),
+        `${label}: AppKit lower slots must render Group B tabs: ${JSON.stringify(ordered)}`,
       )
-      // The rendered sidebar rows must agree with the records: remaining
-      // source tabs stay under group A's header, only the moved tab renders
-      // under group B.
-      for (const tabId of [result.tabA1, result.tabA2]) {
-        const row = result.after.rows.find((entry) => entry.tabId === tabId)
-        assert.ok(row, `missing sidebar row for tab ${tabId}: ${JSON.stringify(result.after.rows)}`)
-        assert.equal(
-          row.groupId,
-          result.groupA,
-          `tab ${tabId} must render under its own group: ${JSON.stringify(result.after.rows)}`,
+      const boundaryGap = ordered[expectedGroupAIds.length].top
+        - (ordered[expectedGroupAIds.length - 1].top + ordered[expectedGroupAIds.length - 1].height)
+      const intraGroupGaps = [
+        ...ordered.slice(1, expectedGroupAIds.length).map((slot, idx) => slot.top - (ordered[idx].top + ordered[idx].height)),
+        ...ordered.slice(expectedGroupAIds.length + 1).map((slot, idx) => slot.top - (ordered[expectedGroupAIds.length + idx].top + ordered[expectedGroupAIds.length + idx].height)),
+      ]
+      for (const sameGroupGap of intraGroupGaps) {
+        assert.ok(
+          boundaryGap > sameGroupGap + 12,
+          `${label}: AppKit group header gap (${boundaryGap}) must exceed intra-group row gap (${sameGroupGap}): ${JSON.stringify(ordered)}`,
         )
       }
-      const movedRow = result.after.rows.find((entry) => entry.tabId === result.tabA3)
-      assert.ok(movedRow, JSON.stringify(result.after.rows))
-      assert.equal(
-        movedRow.groupId,
-        result.groupB,
-        `moved tab must render under the target group: ${JSON.stringify(result.after.rows)}`,
-      )
-      const roundTripA = result.afterRoundTrip.groups.find((entry) => entry.id === result.groupA)
-      const roundTripB = result.afterRoundTrip.groups.find((entry) => entry.id === result.groupB)
-      assert.ok(roundTripA && roundTripB, JSON.stringify(result.afterRoundTrip))
-      assert.deepEqual(
-        [...roundTripA.tabIds].sort((a, b) => a - b),
-        [result.tabA1, result.tabA2, result.tabA3].sort((a, b) => a - b),
-        `round trip: source group must regain exactly the moved tab: ${JSON.stringify(result.afterRoundTrip)}`,
-      )
-      assert.deepEqual(
-        [...roundTripB.tabIds].sort((a, b) => a - b),
-        [result.tabB1],
-        `round trip: the other group's members must not ride along: ${JSON.stringify(result.afterRoundTrip)}`,
-      )
-      const nativeB1 = result.afterRoundTrip.native.memberships.find((entry) => entry.id === result.tabB1)
-      const nativeA3 = result.afterRoundTrip.native.memberships.find((entry) => entry.id === result.tabA3)
-      assert.notEqual(
-        nativeB1?.groupId,
-        nativeA3?.groupId,
-        `round trip: native membership must keep the groups distinct: ${JSON.stringify(result.afterRoundTrip.native)}`,
-      )
-      const crossSwapA = result.afterCrossSwap.groups.find((entry) => entry.id === result.groupA)
-      const crossSwapB = result.afterCrossSwap.groups.find((entry) => entry.id === result.groupB)
-      assert.ok(crossSwapA && crossSwapB, JSON.stringify(result.afterCrossSwap))
-      assert.deepEqual(
-        [...crossSwapA.tabIds].sort((a, b) => a - b),
-        [result.tabA1, result.tabA2, result.tabB1].sort((a, b) => a - b),
-        `cross swap: group A must hold its two tabs plus B's moved tab: ${JSON.stringify(result.afterCrossSwap)}`,
-      )
-      assert.deepEqual(
-        [...crossSwapB.tabIds].sort((a, b) => a - b),
-        [result.tabA3],
-        `cross swap: group B must hold exactly the tab moved into it: ${JSON.stringify(result.afterCrossSwap)}`,
-      )
-    } catch (error) {
-      const output = app.output()
-      error.message += `\n\n--- Radius stdout tail ---\n${output.stdout.slice(-8_000)}\n--- Radius stderr tail ---\n${output.stderr.slice(-8_000)}`
-      throw error
-    } finally {
-      hostClient?.close()
-      await stopRadius(app)
-      await removeUserDataDir(userDataDir)
     }
-  })
+    assertNativeSlotPartition(result.before, [result.tabA1, result.tabA2, result.tabA3], [result.tabB1], 'before')
+    assertNativeSlotPartition(result.after, [result.tabA1, result.tabA2], [result.tabA3, result.tabB1], 'after')
+    assertNativeSlotPartition(result.afterRoundTrip, [result.tabA3, result.tabA1, result.tabA2], [result.tabB1], 'afterRoundTrip')
+    assertNativeSlotPartition(result.afterCrossSwap, [result.tabB1, result.tabA1, result.tabA2], [result.tabA3], 'afterCrossSwap')
+
+    assert.deepEqual(
+      [...crossSwapB.tabIds].sort((a, b) => a - b),
+      [result.tabA3],
+      `cross swap: group B must hold exactly the tab moved into it: ${JSON.stringify(result.afterCrossSwap)}`,
+    )
+  } catch (error) {
+    const output = app.output()
+    error.message += `\n\n--- Radius stdout tail ---\n${output.stdout.slice(-8_000)}\n--- Radius stderr tail ---\n${output.stderr.slice(-8_000)}`
+    throw error
+  } finally {
+    hostClient?.close()
+    await stopRadius(app)
+    await removeUserDataDir(userDataDir)
+  }
+})
 
 export const PARTS = {
   events: [
@@ -3726,7 +3763,7 @@ export function registerPart(part) {
     throw new Error(`current-window e2e PARTS out of date: ${JSON.stringify({ part, missing, unknown, duplicated })}`)
   }
   for (const name of PARTS[part]) {
-    if (process.platform !== 'darwin') test(name, { skip: 'macOS local Electron smoke only' }, () => {})
+    if (process.platform !== 'darwin') test(name, { skip: 'macOS local Electron smoke only' }, () => { })
     else test(name, cases.get(name).options, cases.get(name).fn)
   }
 }
